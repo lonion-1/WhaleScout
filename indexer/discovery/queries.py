@@ -1,15 +1,13 @@
 # Copyright (c) 2026 EazyWhale (https://github.com/lonion-1)
 # SPDX-License-Identifier: MIT
-"""Generator query terpadu: kombinasi TOML statis + feed_cache adaptif + perburuan mirror."""
-
-from __future__ import annotations
+"""Generator query terpadu (Python 3.14+): kombinasi TOML statis + feed_cache adaptif + mirror."""
 
 import random
 import time
 
 from ..config_loader import IndexerConfig
-from ..text_utils import norm_space
 from .feed_cache import pop_queries_for_indexing
+from ..text_utils import norm_space
 
 DAY = 86400
 
@@ -20,6 +18,8 @@ def build_static_queries(
     year = str(time.gmtime(ts).tm_year)
     out: list[tuple[str, str]] = []
     for cat, rule in cfg.categories.items():
+        if not rule.enabled:
+            continue
         if cats and cat not in cats:
             continue
         qc = rule.queries_cfg
@@ -54,7 +54,9 @@ def pick_run_queries(
     dry: bool = False,
 ) -> list[tuple[str, str]]:
     """Gabungkan query dari self-pruning feed_cache dan template statis secara seimbang per kategori."""
-    active_cats = [c for c in cfg.categories if not cats or c in cats]
+    active_cats = [
+        c for c, r in cfg.categories.items() if r.enabled and (not cats or c in cats)
+    ]
     if not active_cats:
         return []
 
@@ -129,6 +131,9 @@ def build_mirror_queries(
         return []
     raw: list[tuple[str, str]] = []
     for cat, b in brands_with_cat:
+        rule = cfg.categories.get(cat)
+        if rule is not None and not rule.enabled:
+            continue
         clean_b = norm_space(b).lower()
         if len(clean_b) < 4:
             continue
