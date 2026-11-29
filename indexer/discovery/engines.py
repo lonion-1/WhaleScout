@@ -1,7 +1,7 @@
 # Copyright (c) 2026 EazyWhale (https://github.com/lonion-1)
 # SPDX-License-Identifier: MIT
 """Router mesin pencari (SearXNG auto-discovery + HTML fallback) dengan:
-- Ekstraksi SERP berbasis selectolax (fallback beautifulsoup4), bebas RegEx rapuh.
+- Ekstraksi SERP berbasis selectolax.lexbor (LexborHTMLParser, fallback beautifulsoup4).
 - Auto-switch bahasa ISO & header UA dinamis per engine dari ua_profiles.toml.
 - Dukungan pemanggilan sinkron (search) maupun asinkron (asearch) dengan HTTP tiered.
 """
@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from bs4 import BeautifulSoup
-from selectolax.parser import HTMLParser
+from selectolax.lexbor import LexborHTMLParser
 
 from ..text_utils import norm_space, registrable_domain, strip_tags
 from .ua_caller import UACaller
@@ -399,12 +399,12 @@ def _extract_serp_hits_dom(
     engine_root: str,
     multi_tlds: frozenset[str],
 ) -> list[SearchHit]:
-    """Ekstrak hasil SERP menggunakan selectolax (fallback beautifulsoup4)."""
+    """Ekstrak hasil SERP menggunakan LexborHTMLParser (fallback beautifulsoup4)."""
     seen: set[str] = set()
     hits: list[SearchHit] = []
 
     try:
-        tree = HTMLParser(raw_html)
+        tree = LexborHTMLParser(raw_html)
         for bad in tree.css("script, style, nav, header, footer"):
             bad.decompose()
 
@@ -608,7 +608,9 @@ class HtmlSearchEngine:
     def _parse_html_response(self, raw_html: str) -> SearchResult:
         if detect_serp_block(raw_html, self.waf_signatures):
             return "blocked", []
-        hits = _extract_serp_hits_dom(raw_html, self.name, self.root, self.multi_tlds)
+        hits = _extract_serp_hits_dom(
+            raw_html, self.name, self.root, self.multi_tlds
+        )
         return "ok", hits
 
     def search(
