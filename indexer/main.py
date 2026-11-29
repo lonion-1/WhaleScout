@@ -1,28 +1,31 @@
 # Copyright (c) 2026 EazyWhale (https://github.com/lonion-1)
 # SPDX-License-Identifier: MIT
-"""Front-Gate Web Indexer (Tier 1) — Orkestrator Utama."""
-
-from __future__ import annotations
+"""Front-Gate Web Indexer (Tier 1 — Python 3.14+ Hybrid):
+- Konkurensi I/O jaringan asinkron (asyncio + httpx + curl_cffi).
+- Konkurensi CPU DOM parsing (selectolax/BS4) & 4-Pillar Gatekeeper via ThreadPoolExecutor (No-GIL friendly).
+"""
 
 import argparse
+import asyncio
 import heapq
 import itertools
 import os
 import random
+import threading
 import time
 import traceback
 import urllib.parse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from .config_loader import ConfigError, IndexerConfig, load_indexer_config
-from .harvest.auto_seed import harvest_autocomplete
 from .discovery.engines import EnginePool, SearchHit, build_engine_pool
 from .discovery.feed_cache import report_query_outcome
-from .discovery.queries import build_mirror_queries, pick_run_queries
+from .harvest.auto_seed import harvest_autocomplete
 from .inspector.dom_parser import parse_html_zones
 from .inspector.fetcher import SimpleHttpClient
 from .inspector.gatekeeper import decide_gate_verdict, needs_adaptive_probe
 from .models import GateVerdict
+from .discovery.queries import build_mirror_queries, pick_run_queries
 from .self_test import run_self_test
 from .storage.state import IndexerState
 from .text_utils import extract_safe_domain
@@ -33,6 +36,44 @@ DAY = 86400
 def log(tag: str, msg: str) -> None:
     ts = time.strftime("%H:%M:%S", time.gmtime())
     print(f"[{ts}] [{tag}] {msg}", flush=True)
+
+
+def _evaluate_html_cpu(
+    cfg: IndexerConfig,
+    final_dom: str,
+    final_url: str,
+    raw_html: str,
+    hint_cat: str,
+) -> tuple[object, str]:
+    """Jalankan DOM parsing (selectolax/BS4) & cek kebutuhan probe di thread CPU."""
+    landing_zones = parse_html_zones(raw_html, final_url)
+    probe_url = needs_adaptive_probe(cfg, final_dom, landing_zones, hint_cat=hint_cat)
+    return landing_zones, probe_url
+
+
+def _finalize_verdict_cpu(
+    cfg: IndexerConfig,
+    final_dom: str,
+    landing_zones: object,
+    hint_cat: str,
+    secondary_raw: tuple[str, str] | None,
+) -> GateVerdict:
+    """Parse halaman probe kedua (bila ada) & putuskan vonis 4-Pillar di thread CPU."""
+    secondary_zones = None
+    probed_used = ""
+    if secondary_raw is not None:
+        sec_url, sec_html = secondary_raw
+        secondary_zones = parse_html_zones(sec_html, sec_url)
+        probed_used = sec_url
+
+    return decide_gate_verdict(
+        cfg,
+        final_dom,
+        landing_zones,  # type: ignore[arg-type]
+        hint_cat=hint_cat,
+        secondary_zones=secondary_zones,
+        probed_url=probed_used,
+    )
 
 
 class FrontGateIndexer:
@@ -49,6 +90,7 @@ class FrontGateIndexer:
         self.http = http
         self.R = cfg.run
         self.ts = int(time.time())
+        self._state_lock = threading.Lock()
 
         self.heap: list[tuple[float, int, str]] = []
         self.seq = itertools.count()
@@ -68,6 +110,15 @@ class FrontGateIndexer:
             "rejected": 0,
             "failed": 0,
         }
+
+    def _default_lang(self) -> str:
+        raw_lang = self.cfg.engines.get("language", "id")
+        if isinstance(raw_lang, list):
+            for item in raw_lang:
+                if str(item).strip():
+                    return str(item).strip()
+            return "id"
+        return str(raw_lang).strip() or "id"
 
     def push_lead(
         self,
@@ -90,45 +141,46 @@ class FrontGateIndexer:
         if not dom:
             return False
 
-        veto_rec = self.state.vetoed.get(dom)
-        if veto_rec and not force:
-            veto_days = int(self.R.get("veto_revisit_days", 90))
-            if self.ts - int(veto_rec.get("t", 0)) < veto_days * DAY:
-                return False
-
-        if not force:
-            sd = self.state.seen.get(dom)
-            if sd:
-                bad = sd.get("k") in ("dead", "blocked", "transient", "ssrf")
-                lim = (
-                    int(self.R.get("dead_revisit_days", 14))
-                    if bad
-                    else int(self.R.get("revisit_days", 30))
-                )
-                if self.ts - int(sd.get("t", 0)) < lim * DAY:
+        with self._state_lock:
+            veto_rec = self.state.vetoed.get(dom)
+            if veto_rec and not force:
+                veto_days = int(self.R.get("veto_revisit_days", 90))
+                if self.ts - int(veto_rec.get("t", 0)) < veto_days * DAY:
                     return False
 
-        if len(self.state.frontier) >= int(self.R.get("frontier_max", 30000)) * 2:
-            return False
+            if not force:
+                sd = self.state.seen.get(dom)
+                if sd:
+                    bad = sd.get("k") in ("dead", "blocked", "transient", "ssrf")
+                    lim = (
+                        int(self.R.get("dead_revisit_days", 14))
+                        if bad
+                        else int(self.R.get("revisit_days", 30))
+                    )
+                    if self.ts - int(sd.get("t", 0)) < lim * DAY:
+                        return False
 
-        root_url = f"{p.scheme}://{p.netloc.lower()}/"
-        cur = self.state.frontier.get(root_url)
-        if cur is not None:
-            if priority <= float(cur.get("p", 0)):
+            if len(self.state.frontier) >= int(self.R.get("frontier_max", 30000)) * 2:
                 return False
-            cur["p"] = priority
-            if hint_cat and not cur.get("c"):
-                cur["c"] = hint_cat
-        else:
-            self.state.frontier[root_url] = {
-                "p": priority,
-                "v": via,
-                "d": dom,
-                "c": hint_cat,
-            }
 
-        heapq.heappush(self.heap, (-priority, next(self.seq), root_url))
-        return True
+            root_url = f"{p.scheme}://{p.netloc.lower()}/"
+            cur = self.state.frontier.get(root_url)
+            if cur is not None:
+                if priority <= float(cur.get("p", 0)):
+                    return False
+                cur["p"] = priority
+                if hint_cat and not cur.get("c"):
+                    cur["c"] = hint_cat
+            else:
+                self.state.frontier[root_url] = {
+                    "p": priority,
+                    "v": via,
+                    "d": dom,
+                    "c": hint_cat,
+                }
+
+            heapq.heappush(self.heap, (-priority, next(self.seq), root_url))
+            return True
 
     def pop_task(self, inflight_hosts: set[str]) -> tuple[str, dict] | None:
         delay = float(self.R.get("per_host_delay", 1.2))
@@ -136,29 +188,30 @@ class FrontGateIndexer:
         found: tuple[str, dict] | None = None
         scanned = 0
 
-        while self.heap and scanned < 300:
-            negp, seq, url = heapq.heappop(self.heap)
-            scanned += 1
-            meta = self.state.frontier.get(url)
-            if meta is None or float(meta.get("p", 0)) != -negp:
-                continue
-            host = (urllib.parse.urlparse(url).hostname or "").lower()
-            if self.http.is_tripped(host):
-                del self.state.frontier[url]
-                continue
-            if (
-                host in inflight_hosts
-                or (time.monotonic() - self.last_hit.get(host, 0.0)) < delay
-            ):
-                deferred.append((negp, seq, url))
-                continue
-            found = (url, meta)
-            break
+        with self._state_lock:
+            while self.heap and scanned < 300:
+                negp, seq, url = heapq.heappop(self.heap)
+                scanned += 1
+                meta = self.state.frontier.get(url)
+                if meta is None or float(meta.get("p", 0)) != -negp:
+                    continue
+                host = (urllib.parse.urlparse(url).hostname or "").lower()
+                if self.http.is_tripped(host):
+                    del self.state.frontier[url]
+                    continue
+                if (
+                    host in inflight_hosts
+                    or (time.monotonic() - self.last_hit.get(host, 0.0)) < delay
+                ):
+                    deferred.append((negp, seq, url))
+                    continue
+                found = (url, meta)
+                break
 
-        for item in deferred:
-            heapq.heappush(self.heap, item)
-        if found:
-            del self.state.frontier[found[0]]
+            for item in deferred:
+                heapq.heappush(self.heap, item)
+            if found:
+                del self.state.frontier[found[0]]
         return found
 
     def ingest_search_hit(self, hit: SearchHit, cat: str, q: str) -> bool:
@@ -189,7 +242,7 @@ class FrontGateIndexer:
     def run_search_phase(
         self, queries: list[tuple[str, str]], deadline_ts: float, dry: bool = False
     ) -> None:
-        lang = str(self.cfg.engines.get("language", "id"))
+        lang = self._default_lang()
         pages = int(self.R.get("search_pages", 2))
 
         for cat, q in queries:
@@ -198,14 +251,14 @@ class FrontGateIndexer:
             raw_hits = 0
             new_leads = 0
             for page in range(1, pages + 1):
-                hits = self.pool.search(self.http, q, page, deadline_ts, lang)
+                hits = self.pool.search(self.http, q, page, deadline_ts, lang, cat=cat)
                 if not hits:
                     break
                 raw_hits += len(hits)
                 for h in hits:
                     if self.ingest_search_hit(h, cat, q):
                         new_leads += 1
-                time.sleep(0.5)
+                time.sleep(0.3)
 
             self.state.qdone[q] = int(time.time())
             self.state._dirty_qdone.add(q)
@@ -216,14 +269,62 @@ class FrontGateIndexer:
                 "SEARCH",
                 f"[{cat}] {q[:55]!r}: {raw_hits} hasil -> +{new_leads} lead baru",
             )
-            time.sleep(0.6)
+            time.sleep(0.35)
+
+    async def arun_search_phase(
+        self, queries: list[tuple[str, str]], deadline_ts: float, dry: bool = False
+    ) -> None:
+        """Fase pencarian paralel asinkron (asyncio + httpx/curl_cffi)."""
+        lang = self._default_lang()
+        pages = int(self.R.get("search_pages", 2))
+        concurrency = max(2, min(12, int(self.R.get("workers", 12)) // 4))
+        sem = asyncio.Semaphore(concurrency)
+
+        async def _run_one(cat: str, q: str) -> None:
+            async with sem:
+                if time.monotonic() >= deadline_ts - 8.0:
+                    return
+                raw_hits = 0
+                new_leads = 0
+                for page in range(1, pages + 1):
+                    if time.monotonic() >= deadline_ts - 6.0:
+                        break
+                    hits = await self.pool.asearch(
+                        self.http, q, page, deadline_ts, lang, cat=cat
+                    )
+                    if not hits:
+                        break
+                    raw_hits += len(hits)
+                    for h in hits:
+                        if self.ingest_search_hit(h, cat, q):
+                            new_leads += 1
+                    await asyncio.sleep(0.15)
+
+                with self._state_lock:
+                    self.state.qdone[q] = int(time.time())
+                    self.state._dirty_qdone.add(q)
+                    self.stats["queries"] += 1
+                    self.stats["search_hits"] += raw_hits
+                report_query_outcome(cat, q, new_leads, cfg=self.cfg, dry=dry)
+                log(
+                    "SEARCH",
+                    f"[{cat}] {q[:55]!r}: {raw_hits} hasil -> +{new_leads} lead baru",
+                )
+
+        tasks = [asyncio.create_task(_run_one(cat, q)) for cat, q in queries]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def inspect_lead(self, task: dict, deadline_ts: float) -> dict:
         timeout = float(self.R.get("fetch_timeout", 10))
         max_bytes = int(self.R.get("body_max_bytes", 350_000))
 
         r = self.http.get(
-            task["url"], timeout=timeout, max_bytes=max_bytes, deadline_ts=deadline_ts
+            task["url"],
+            timeout=timeout,
+            max_bytes=max_bytes,
+            deadline_ts=deadline_ts,
+            tier="stealth",
         )
         if not r.ok:
             return {"task": task, "ok": False, "kind": r.kind}
@@ -250,7 +351,11 @@ class FrontGateIndexer:
         probed_used = ""
         if probe_url and time.monotonic() < deadline_ts - 3.0:
             r2 = self.http.get(
-                probe_url, timeout=timeout, max_bytes=max_bytes, deadline_ts=deadline_ts
+                probe_url,
+                timeout=timeout,
+                max_bytes=max_bytes,
+                deadline_ts=deadline_ts,
+                tier="stealth",
             )
             if r2.ok and r2.text:
                 secondary_zones = parse_html_zones(r2.text, r2.url)
@@ -265,6 +370,99 @@ class FrontGateIndexer:
             probed_url=probed_used,
         )
         return {"task": task, "ok": True, "verdict": verdict}
+
+    async def ainspect_lead(
+        self, task: dict, deadline_ts: float, cpu_pool: ThreadPoolExecutor
+    ) -> dict:
+        """Hybrid inspect: I/O jaringan via asyncio, DOM parsing & Gatekeeper via No-GIL thread."""
+        loop = asyncio.get_running_loop()
+        timeout = float(self.R.get("fetch_timeout", 10))
+        max_bytes = int(self.R.get("body_max_bytes", 350_000))
+
+        r = await self.http.aget(
+            task["url"],
+            timeout=timeout,
+            max_bytes=max_bytes,
+            deadline_ts=deadline_ts,
+            tier="stealth",
+        )
+        if not r.ok:
+            return {"task": task, "ok": False, "kind": r.kind}
+
+        final_dom = (
+            extract_safe_domain(
+                r.url,
+                self.cfg.multi_tlds,
+                self.cfg.allowlist,
+                self.cfg.legal.institutional_tlds,
+            )
+            or task["dom"]
+        )
+        low_html = r.text.lower()
+        if any(ph in low_html for ph in self.cfg.parked_hints):
+            return {"task": task, "ok": False, "kind": "dead"}
+
+        hint_cat = task.get("hint_cat", "")
+        landing_zones, probe_url = await loop.run_in_executor(
+            cpu_pool,
+            _evaluate_html_cpu,
+            self.cfg,
+            final_dom,
+            r.url,
+            r.text,
+            hint_cat,
+        )
+
+        secondary_raw: tuple[str, str] | None = None
+        if probe_url and time.monotonic() < deadline_ts - 3.0:
+            r2 = await self.http.aget(
+                probe_url,
+                timeout=timeout,
+                max_bytes=max_bytes,
+                deadline_ts=deadline_ts,
+                tier="stealth",
+            )
+            if r2.ok and r2.text:
+                secondary_raw = (r2.url, r2.text)
+
+        verdict = await loop.run_in_executor(
+            cpu_pool,
+            _finalize_verdict_cpu,
+            self.cfg,
+            final_dom,
+            landing_zones,
+            hint_cat,
+            secondary_raw,
+        )
+        return {"task": task, "ok": True, "verdict": verdict}
+
+    def _apply_inspection_result(self, task: dict, res: dict) -> None:
+        now_ts = int(time.time())
+        with self._state_lock:
+            if not res.get("ok"):
+                self.stats["failed"] += 1
+                self.state.record_fetch_failure(
+                    task["dom"], res.get("kind", "transient"), now_ts
+                )
+                return
+
+            verdict: GateVerdict = res["verdict"]
+            if verdict.probed_subpage:
+                self.stats["probed_subpages"] += 1
+
+            self.state.record_verdict(verdict, task["via"], now_ts)
+            if verdict.domain != task["dom"]:
+                self.state.record_fetch_failure(task["dom"], "redirected", now_ts)
+
+            if verdict.decision == "ACCEPT":
+                self.stats["accepted"] += 1
+                self.new_accepted.append((verdict.category, verdict.domain))
+            elif verdict.decision == "REVIEW":
+                self.stats["review"] += 1
+            elif verdict.decision == "VETO_LEGAL":
+                self.stats["vetoed_legal"] += 1
+            else:
+                self.stats["rejected"] += 1
 
     def run_inspection_phase(self, deadline_ts: float) -> None:
         workers = int(self.R.get("workers", 12))
@@ -310,34 +508,7 @@ class FrontGateIndexer:
                         if self.stats["failed"] <= 5:
                             log("ERROR", f"{task['url'][:65]}: {e!r}")
                         continue
-
-                    now_ts = int(time.time())
-                    if not res.get("ok"):
-                        self.stats["failed"] += 1
-                        self.state.record_fetch_failure(
-                            task["dom"], res.get("kind", "transient"), now_ts
-                        )
-                        continue
-
-                    verdict: GateVerdict = res["verdict"]
-                    if verdict.probed_subpage:
-                        self.stats["probed_subpages"] += 1
-
-                    self.state.record_verdict(verdict, task["via"], now_ts)
-                    if verdict.domain != task["dom"]:
-                        self.state.record_fetch_failure(
-                            task["dom"], "redirected", now_ts
-                        )
-
-                    if verdict.decision == "ACCEPT":
-                        self.stats["accepted"] += 1
-                        self.new_accepted.append((verdict.category, verdict.domain))
-                    elif verdict.decision == "REVIEW":
-                        self.stats["review"] += 1
-                    elif verdict.decision == "VETO_LEGAL":
-                        self.stats["vetoed_legal"] += 1
-                    else:
-                        self.stats["rejected"] += 1
+                    self._apply_inspection_result(task, res)
 
                 if time.monotonic() - last_log > 25.0:
                     last_log = time.monotonic()
@@ -351,6 +522,73 @@ class FrontGateIndexer:
         finally:
             ex.shutdown(wait=False, cancel_futures=True)
 
+    async def arun_inspection_phase(self, deadline_ts: float) -> None:
+        """Fase inspeksi hybrid: asyncio network I/O + ThreadPoolExecutor CPU (No-GIL)."""
+        workers = int(self.R.get("workers", 12))
+        cpu_workers = max(4, min(32, (os.cpu_count() or 4) * 2))
+        cpu_pool = ThreadPoolExecutor(max_workers=cpu_workers)
+        inflight: dict[asyncio.Task, dict] = {}
+        inflight_hosts: set[str] = set()
+        last_log = time.monotonic()
+
+        try:
+            while time.monotonic() < deadline_ts - 3.0:
+                while len(inflight) < workers * 2:
+                    t = self.pop_task(inflight_hosts)
+                    if t is None:
+                        break
+                    url, meta = t
+                    host = (urllib.parse.urlparse(url).hostname or "").lower()
+                    task = {
+                        "url": url,
+                        "dom": meta["d"],
+                        "via": meta.get("v", ""),
+                        "hint_cat": meta.get("c", ""),
+                        "host": host,
+                    }
+                    self.last_hit[host] = time.monotonic()
+                    inflight_hosts.add(host)
+                    atask = asyncio.create_task(
+                        self.ainspect_lead(task, deadline_ts, cpu_pool)
+                    )
+                    inflight[atask] = task
+
+                if not inflight:
+                    if not self.heap:
+                        break
+                    await asyncio.sleep(0.2)
+                    continue
+
+                done, _ = await asyncio.wait(
+                    list(inflight), timeout=2.5, return_when=asyncio.FIRST_COMPLETED
+                )
+                for atask in done:
+                    task = inflight.pop(atask)
+                    inflight_hosts.discard(task["host"])
+                    self.stats["fetched"] += 1
+                    try:
+                        res = atask.result()
+                    except Exception as e:
+                        self.stats["failed"] += 1
+                        if self.stats["failed"] <= 5:
+                            log("ERROR", f"{task['url'][:65]}: {e!r}")
+                        continue
+                    self._apply_inspection_result(task, res)
+
+                if time.monotonic() - last_log > 25.0:
+                    last_log = time.monotonic()
+                    log(
+                        "GATE",
+                        f"checked={self.stats['fetched']} accept={self.stats['accepted']} "
+                        f"review={self.stats['review']} veto_legal={self.stats['vetoed_legal']} "
+                        f"reject={self.stats['rejected']} frontier={len(self.state.frontier)} "
+                        f"sisa={int(deadline_ts - time.monotonic())}s",
+                    )
+        finally:
+            for pending in inflight:
+                pending.cancel()
+            cpu_pool.shutdown(wait=False, cancel_futures=True)
+
     def collect_mirror_brands(self, limit: int) -> list[tuple[str, str]]:
         brands: list[tuple[str, str]] = []
         for cat, dom in self.new_accepted:
@@ -358,6 +596,8 @@ class FrontGateIndexer:
             if len(lab) >= 4 and (cat, lab) not in brands:
                 brands.append((cat, lab))
         for cname, rule in self.cfg.categories.items():
+            if not rule.enabled:
+                continue
             for b in rule.queries_cfg.get("brands", []):
                 clean = str(b).strip().lower()
                 if len(clean) >= 4 and (cname, clean) not in brands:
@@ -394,6 +634,60 @@ def _write_step_summary(
             f.write("\n".join(lines) + "\n\n")
     except OSError:
         pass
+
+
+async def _run_pipeline_async(
+    ix: FrontGateIndexer,
+    cfg: IndexerConfig,
+    state: IndexerState,
+    *,
+    queries_arg: int,
+    budget: int,
+    repeat_days: int,
+    cats: set[str] | None,
+    dry: bool,
+) -> tuple[float, dict]:
+    t0 = time.monotonic()
+    end_ts = t0 + max(30, budget - 45)
+    exp = {
+        "candidates": len(state.candidates),
+        "review": len(state.review),
+        "vetoed": len(state.vetoed),
+    }
+
+    try:
+        q_target = queries_arg or int(cfg.run.get("queries_per_run", 65))
+        qs = pick_run_queries(
+            cfg, state.qdone, ix.ts, q_target, repeat_days, cats=cats, dry=dry
+        )
+        log("PLAN", f"{len(qs)} query disiapkan untuk tahap pencarian awal")
+
+        search_deadline = t0 + (end_ts - t0) * 0.28
+        await ix.arun_search_phase(qs, search_deadline, dry=dry)
+
+        inspect1_deadline = t0 + (end_ts - t0) * 0.78
+        await ix.arun_inspection_phase(inspect1_deadline)
+
+        n_mirror = int(cfg.run.get("mirror_queries_per_run", 35))
+        brands = ix.collect_mirror_brands(max(6, n_mirror // 2))
+        mqs = build_mirror_queries(
+            cfg, brands, n_mirror, state.qdone, ix.ts, repeat_days
+        )
+        if mqs and time.monotonic() < end_ts - 15.0:
+            log("MIRROR", f"{len(mqs)} query perburuan mirror dijalankan")
+            await ix.arun_search_phase(mqs, t0 + (end_ts - t0) * 0.88, dry=dry)
+            await ix.arun_inspection_phase(end_ts)
+    except Exception as e:
+        log("ERROR", f"Indexer crash: {e!r}")
+        traceback.print_exc()
+    finally:
+        await ix.http.aclose()
+        try:
+            exp = state.save(dry=dry)
+        except Exception as e:
+            log("ERROR", f"Gagal menyimpan state: {e!r}")
+
+    return round(time.monotonic() - t0), exp
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -467,46 +761,19 @@ def main(argv: list[str] | None = None) -> int:
     http = SimpleHttpClient(dry=args.dry_run)
     ix = FrontGateIndexer(cfg, state, pool, http)
 
-    t0 = time.monotonic()
-    end_ts = t0 + max(30, budget - 45)
-    exp = {
-        "candidates": len(state.candidates),
-        "review": len(state.review),
-        "vetoed": len(state.vetoed),
-    }
-
-    try:
-        q_target = args.queries or int(cfg.run.get("queries_per_run", 65))
-        qs = pick_run_queries(
-            cfg, state.qdone, ix.ts, q_target, repeat_days, cats=cats, dry=args.dry_run
+    elapsed, exp = asyncio.run(
+        _run_pipeline_async(
+            ix,
+            cfg,
+            state,
+            queries_arg=args.queries,
+            budget=budget,
+            repeat_days=repeat_days,
+            cats=cats,
+            dry=args.dry_run,
         )
-        log("PLAN", f"{len(qs)} query disiapkan untuk tahap pencarian awal")
+    )
 
-        search_deadline = t0 + (end_ts - t0) * 0.28
-        ix.run_search_phase(qs, search_deadline, dry=args.dry_run)
-
-        inspect1_deadline = t0 + (end_ts - t0) * 0.78
-        ix.run_inspection_phase(inspect1_deadline)
-
-        n_mirror = int(cfg.run.get("mirror_queries_per_run", 35))
-        brands = ix.collect_mirror_brands(max(6, n_mirror // 2))
-        mqs = build_mirror_queries(
-            cfg, brands, n_mirror, state.qdone, ix.ts, repeat_days
-        )
-        if mqs and time.monotonic() < end_ts - 15.0:
-            log("MIRROR", f"{len(mqs)} query perburuan mirror dijalankan")
-            ix.run_search_phase(mqs, t0 + (end_ts - t0) * 0.88, dry=args.dry_run)
-            ix.run_inspection_phase(end_ts)
-    except Exception as e:
-        log("ERROR", f"Indexer crash: {e!r}")
-        traceback.print_exc()
-    finally:
-        try:
-            exp = state.save(dry=args.dry_run)
-        except Exception as e:
-            log("ERROR", f"Gagal menyimpan state: {e!r}")
-
-    elapsed = round(time.monotonic() - t0)
     st = ix.stats
     log(
         "HASIL",
