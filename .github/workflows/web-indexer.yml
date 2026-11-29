@@ -37,12 +37,12 @@ jobs:
       - name: Ambil isi repo
         uses: actions/checkout@v4
 
-      - name: Cek ketersediaan token EazyVault
+      - name: Cek ketersediaan token untuk mengambil
         id: vault_check
         env:
-          VAULT_TOKEN: ${{ secrets.EAZYVAULT_TOKEN }}
+          VAULT_TOKEN: ${{ secrets.BINGO }}
         run: |
-          if [ -n "$VAULT_TOKEN" ]; then
+          if [ -n "$BINGO" ]; then
             echo "available=true" >> "$GITHUB_OUTPUT"
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
@@ -53,7 +53,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: lonion-1/EazyVault
-          token: ${{ secrets.EAZYVAULT_TOKEN }}
+          token: ${{ secrets.BINGO }}
           path: _vault
 
       - name: Pasang Python 3.14
@@ -177,18 +177,27 @@ jobs:
           path: .cache/webindex
           key: webindex-v2-${{ github.run_id }}
 
-      - name: Simpan kandidat ke GitHub
-        if: ${{ !inputs.dry_run }}
+      - name: Simpan kandidat ke Vault (Private)
+        if: ${{ !inputs.dry_run && steps.vault_check.outputs.available == 'true' }}
+        env:
+          VAULT_TOKEN: ${{ secrets.BINGO }}
         run: |
           if [ ! -d "Candidates" ]; then
             echo "[INFO] Folder Candidates tidak ditemukan, tidak ada yang di-commit."
             exit 0
           fi
 
+          git clone "https://x-access-token:${BINGO}@github.com/lonion-1/Vault.git" _vault_out
+          
+          mkdir -p _vault_out/Candidates
+          cp -rf Candidates/* _vault_out/Candidates/
+
+          cd _vault_out
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          BRANCH="${GITHUB_REF_NAME:-main}"
+          BRANCH=$(git rev-parse --abbrev-ref HEAD)
+
           for i in 1 2 3; do
             git fetch origin "$BRANCH"
             git reset --soft "origin/$BRANCH"
@@ -196,12 +205,13 @@ jobs:
             git add Candidates
 
             if git diff --staged --quiet; then
-              echo "Tidak ada kandidat baru."
+              echo "Tidak ada kandidat baru untuk Vault."
               exit 0
             fi
 
             git commit -m "chore(indexer): perbarui kandidat Front-Gate [skip ci]"
             if git push origin "HEAD:$BRANCH"; then
+              echo "[SUCCESS] Berhasil push ke Vault."
               exit 0
             fi
             sleep 5
