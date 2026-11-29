@@ -213,9 +213,7 @@ def load_indexer_config(config_path: str | Path | None = None) -> IndexerConfig:
     default_mirror_re = _compile_union(
         _dedup_str_list(defaults_raw.get("mirror_patterns", []))
     )
-    default_ad_re = _compile_union(
-        _dedup_str_list(defaults_raw.get("ad_markers", []))
-    )
+    default_ad_re = _compile_union(_dedup_str_list(defaults_raw.get("ad_markers", [])))
 
     # Allowlist: gabungkan [protect].domains + [official] dari brands.toml
     protect = raw.get("protect", {})
@@ -238,9 +236,7 @@ def load_indexer_config(config_path: str | Path | None = None) -> IndexerConfig:
                 )
 
     cfg.allowlist = allowlist
-    cfg.parked_hints = [
-        h.lower() for h in _dedup_str_list(raw.get("parked_hints", []))
-    ]
+    cfg.parked_hints = [h.lower() for h in _dedup_str_list(raw.get("parked_hints", []))]
     cfg.brands_cfg = {
         "tlds": _dedup_str_list(raw.get("tlds", [])),
         "dict_tlds": _dedup_str_list(raw.get("dict_tlds", [])),
@@ -263,9 +259,7 @@ def load_indexer_config(config_path: str | Path | None = None) -> IndexerConfig:
         cfg.legal.re_action_path = _compile_union(
             _dedup_str_list(legal_raw.get("action_paths", []))
         )
-        cfg.legal.identity_paths = _dedup_str_list(
-            legal_raw.get("identity_paths", [])
-        )
+        cfg.legal.identity_paths = _dedup_str_list(legal_raw.get("identity_paths", []))
         for pname, pdata in legal_raw.get("profiles", {}).items():
             if not isinstance(pdata, dict):
                 continue
@@ -399,9 +393,7 @@ def load_indexer_config(config_path: str | Path | None = None) -> IndexerConfig:
             )
         )
         veto_legal_threshold = int(
-            cdata.get(
-                "veto_legal_threshold", meta.get("veto_legal_threshold", 6)
-            )
+            cdata.get("veto_legal_threshold", meta.get("veto_legal_threshold", 6))
         )
 
         qspec = cfg.queries.get(cname)
@@ -435,9 +427,7 @@ def load_indexer_config(config_path: str | Path | None = None) -> IndexerConfig:
             min_illegal_score=min_illegal_score,
             curate_score=int(cdata.get("curate_score", 9)),
             veto_legal_threshold=veto_legal_threshold,
-            outbound_ratio_threshold=float(
-                cdata.get("outbound_ratio_threshold", 0.45)
-            ),
+            outbound_ratio_threshold=float(cdata.get("outbound_ratio_threshold", 0.45)),
             accept_language=accept_language,
             high_risk_tlds=cat_high_risk_tlds,
             re_domain_hints=_compile_union(hints),
@@ -449,9 +439,7 @@ def load_indexer_config(config_path: str | Path | None = None) -> IndexerConfig:
             re_url_paths=_compile_union(url_paths),
             re_dom_signatures=_compile_union(dom_signatures),
             re_suspect_outbound=_compile_union(suspect_outbound),
-            re_ad_markers=_compile_union(ad_markers)
-            if ad_markers
-            else default_ad_re,
+            re_ad_markers=_compile_union(ad_markers) if ad_markers else default_ad_re,
             queries_cfg=queries_dict,
             raw=raw_cat_copy,
         )
