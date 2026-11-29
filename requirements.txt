@@ -2,3 +2,5 @@ httpx
 curl_cffi
 selectolax
 beautifulsoup4
+curl_cffi>=0.10
+httpx[http2]
