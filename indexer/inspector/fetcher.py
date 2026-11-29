@@ -8,6 +8,7 @@
 """
 
 import asyncio
+import importlib.util
 import ipaddress
 import socket
 import threading
@@ -22,6 +23,8 @@ import curl_cffi.requests as _curl_requests
 import httpx
 from curl_cffi import CurlError, CurlOpt
 from curl_cffi.requests import AsyncSession, Session
+
+_HAS_H2: bool = importlib.util.find_spec("h2") is not None
 
 
 def _discover_curl_exceptions() -> tuple[type[Exception], ...]:
