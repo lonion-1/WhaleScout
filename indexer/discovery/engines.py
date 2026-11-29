@@ -1,39 +1,35 @@
 # Copyright (c) 2026 EazyWhale (https://github.com/lonion-1)
 # SPDX-License-Identifier: MIT
-"""Router mesin pencari (SearXNG auto-discovery + HTML fallback) & pembersih redirect SERP."""
+"""Router mesin pencari (SearXNG auto-discovery + HTML fallback) dengan:
+- Ekstraksi SERP berbasis selectolax (fallback beautifulsoup4), bebas RegEx rapuh.
+- Auto-switch bahasa ISO & header UA dinamis per engine dari ua_profiles.toml.
+- Dukungan pemanggilan sinkron (search) maupun asinkron (asearch) dengan HTTP tiered.
+"""
 
+import asyncio
 import base64
 import html
 import json
 import os
 import random
-import re
 import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..text_utils import registrable_domain, strip_tags
+from bs4 import BeautifulSoup
+from selectolax.parser import HTMLParser
+
+from ..text_utils import norm_space, registrable_domain, strip_tags
 from .ua_caller import UACaller
 
 type SearchResult = tuple[str, list[SearchHit]]
 
 SEARX_SPACE_URL = "https://searx.space/data/instances.json"
-_DEFAULT_UA_CALLER = UACaller.from_config({})
-
-RE_A = re.compile(
-    r'<a\b[^>]*?href=["\']([^"\']+)["\'][^>]*>([\s\S]*?)</a>', re.IGNORECASE
-)
-
-# Batas tag pembuka elemen struktur SERP agar ekstraksi snippet berhenti sebelum hasil berikutnya
-RE_SNIPPET_BOUNDARY = re.compile(
-    r"<(?:a|article|section|li|tr|h[1-6]|header|footer|nav|form)\b",
-    re.IGNORECASE,
-)
+_DEFAULT_UA_CALLER = UACaller.from_toml()
 
 ENGINE_NOISE_DOMAINS = frozenset(
     {
@@ -153,27 +149,6 @@ JUNK_ANCHOR_TEXTS = frozenset(
     }
 )
 
-BLOCK_SIGNATURES = (
-    "smartcaptcha",
-    "cf-browser-verification",
-    "challenge-platform",
-    "just a moment...",
-    "are you a robot",
-    "unusual traffic",
-    "automated queries",
-    "anomaly-modal",
-    "anomaly.js",
-    "g-recaptcha",
-    "h-captcha",
-    "cf-turnstile",
-    "/sorry/index",
-    "verify you are human",
-    "detected unusual traffic",
-    "too many requests",
-    "rate limit exceeded",
-    "access denied",
-)
-
 _DISCOVERY_LOCK = threading.Lock()
 _DISCOVERY_RUNNING = False
 
@@ -196,7 +171,7 @@ def _http_get_raw(
         url,
         headers={
             "User-Agent": caller.pick_desktop_ua(),
-            "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
+            "Accept": "application/json,text/javascript,*/*;q=0.8",
             "Accept-Encoding": "identity",
         },
     )
@@ -384,22 +359,117 @@ def decode_serp_url(url: str) -> str:
     )
 
 
-def detect_serp_block(raw_html: str, extra_signatures: tuple[str, ...] = ()) -> bool:
+def detect_serp_block(raw_html: str, waf_signatures: tuple[str, ...] = ()) -> bool:
+    """Cek indikasi blokir WAF / CAPTCHA berdasarkan tanda dari engines.toml."""
+    if not waf_signatures:
+        return False
     sample = raw_html[:24000].lower()
-    if any(sig in sample for sig in BLOCK_SIGNATURES):
-        return True
-    return bool(extra_signatures) and any(sig in sample for sig in extra_signatures)
+    return any(sig in sample for sig in waf_signatures)
 
 
-def _extract_trailing_snippet(raw_html: str, anchor_end: int, title: str) -> str:
-    chunk = raw_html[anchor_end : anchor_end + 800]
-    boundary = RE_SNIPPET_BOUNDARY.search(chunk)
-    if boundary:
-        chunk = chunk[: boundary.start()]
-    txt = strip_tags(chunk)
-    if not txt or txt.lower() == title.lower():
-        return ""
-    return txt[:240]
+def _is_valid_serp_candidate(
+    url: str,
+    title: str,
+    engine_root: str,
+    multi_tlds: frozenset[str],
+) -> bool:
+    p = urllib.parse.urlparse(url)
+    reg = registrable_domain(p.netloc.lower(), multi_tlds)
+    if not reg or reg == engine_root or reg in ENGINE_NOISE_DOMAINS:
+        return False
+
+    path_lower = p.path.lower()
+    if any(path_lower.endswith(ext) for ext in STATIC_ASSET_EXTS):
+        return False
+
+    if (
+        len(title) < 3
+        or title.isdigit()
+        or title.lower() in JUNK_ANCHOR_TEXTS
+        or not any(ch.isalnum() for ch in title)
+    ):
+        return False
+
+    return True
+
+
+def _extract_serp_hits_dom(
+    raw_html: str,
+    engine_name: str,
+    engine_root: str,
+    multi_tlds: frozenset[str],
+) -> list[SearchHit]:
+    """Ekstrak hasil SERP menggunakan selectolax (fallback beautifulsoup4)."""
+    seen: set[str] = set()
+    hits: list[SearchHit] = []
+
+    try:
+        tree = HTMLParser(raw_html)
+        for bad in tree.css("script, style, nav, header, footer"):
+            bad.decompose()
+
+        for anode in tree.css("a[href]"):
+            href = (anode.attributes.get("href") or "").strip()
+            u = decode_serp_url(href)
+            if not u or u in seen:
+                continue
+
+            title = norm_space(anode.text(separator=" "))[:180]
+            if not title:
+                title = norm_space(
+                    anode.attributes.get("title")
+                    or anode.attributes.get("aria-label")
+                    or ""
+                )[:180]
+
+            if not _is_valid_serp_candidate(u, title, engine_root, multi_tlds):
+                continue
+
+            seen.add(u)
+            snippet = ""
+            parent = anode.parent
+            if parent is not None:
+                p_txt = norm_space(parent.text(separator=" "))
+                if p_txt.lower().startswith(title.lower()):
+                    p_txt = p_txt[len(title) :].strip(" -|·:")
+                if p_txt and p_txt.lower() != title.lower():
+                    snippet = p_txt[:240]
+
+            hits.append(
+                SearchHit(url=u, title=title, snippet=snippet, engine=engine_name)
+            )
+        if hits:
+            return hits
+    except Exception:
+        pass
+
+    # Fallback BeautifulSoup4 untuk HTML SERP yang sangat rusak
+    soup = BeautifulSoup(raw_html, "html.parser")
+    for bad in soup.find_all(["script", "style", "nav", "header", "footer"]):
+        bad.decompose()
+
+    for a in soup.find_all("a", href=True):
+        href = str(a.get("href") or "").strip()
+        u = decode_serp_url(href)
+        if not u or u in seen:
+            continue
+
+        title = norm_space(a.get_text(" "))[:180]
+        if not _is_valid_serp_candidate(u, title, engine_root, multi_tlds):
+            continue
+
+        seen.add(u)
+        snippet = ""
+        if a.parent is not None:
+            p_txt = norm_space(a.parent.get_text(" "))
+            if p_txt.lower().startswith(title.lower()):
+                p_txt = p_txt[len(title) :].strip(" -|·:")
+            if p_txt and p_txt.lower() != title.lower():
+                snippet = p_txt[:240]
+
+        hits.append(SearchHit(url=u, title=title, snippet=snippet, engine=engine_name))
+
+    return hits
 
 
 class SearxngEngine:
@@ -407,23 +477,26 @@ class SearxngEngine:
         self.base = base.rstrip("/")
         self.name = "searxng@" + urllib.parse.urlparse(self.base).netloc
         self.ua_caller = ua_caller or _DEFAULT_UA_CALLER
+        self.auto_lang = self.ua_caller.lang_for(self.name, self.base)
 
     def next_headers(self) -> dict[str, str]:
-        """Siapkan header User-Agent & Accept-Language untuk sesi request berikutnya."""
-        return self.ua_caller.build_headers(self.name)
-
-    def search(
-        self, http, q: str, page: int, deadline_ts: float, lang: str
-    ) -> SearchResult:
-        url = (
-            f"{self.base}/search?q={urllib.parse.quote_plus(q)}&format=json&pageno={page}"
-            f"&language={urllib.parse.quote_plus(lang or 'id')}&safesearch=0&categories=general"
+        """Siapkan header User-Agent & Accept-Language ISO untuk instance SearXNG."""
+        return self.ua_caller.build_headers(
+            self.name,
+            self.base,
+            extra={"Accept": "application/json,text/html;q=0.9,*/*;q=0.8"},
         )
-        r = http.get(url, timeout=8.0, max_bytes=400_000, deadline_ts=deadline_ts)
-        if not r.ok:
-            return r.kind, []
+
+    def _build_url(self, q: str, page: int, lang: str) -> str:
+        eff_lang = self.auto_lang or lang or "id"
+        return (
+            f"{self.base}/search?q={urllib.parse.quote_plus(q)}&format=json&pageno={page}"
+            f"&language={urllib.parse.quote_plus(eff_lang)}&safesearch=0&categories=general"
+        )
+
+    def _parse_json_response(self, raw_text: str) -> SearchResult:
         try:
-            data = json.loads(r.text)
+            data = json.loads(raw_text)
         except ValueError:
             return "blocked", []
 
@@ -455,6 +528,36 @@ class SearxngEngine:
             )
         return "ok", hits
 
+    def search(
+        self, http, q: str, page: int, deadline_ts: float, lang: str
+    ) -> SearchResult:
+        r = http.get(
+            self._build_url(q, page, lang),
+            timeout=8.0,
+            max_bytes=400_000,
+            deadline_ts=deadline_ts,
+            headers=self.next_headers(),
+            tier="auto",
+        )
+        if not r.ok:
+            return r.kind, []
+        return self._parse_json_response(r.text)
+
+    async def asearch(
+        self, http, q: str, page: int, deadline_ts: float, lang: str
+    ) -> SearchResult:
+        r = await http.aget(
+            self._build_url(q, page, lang),
+            timeout=8.0,
+            max_bytes=400_000,
+            deadline_ts=deadline_ts,
+            headers=self.next_headers(),
+            tier="auto",
+        )
+        if not r.ok:
+            return r.kind, []
+        return self._parse_json_response(r.text)
+
 
 class HtmlSearchEngine:
     def __init__(
@@ -476,9 +579,10 @@ class HtmlSearchEngine:
         self.timeout = max(3.0, float(timeout))
         self.step = max(1, int(step))
         self.start_offset = max(0, int(start_offset))
-        self.default_lang = default_lang.strip()
         self.waf_signatures = waf_signatures
         self.ua_caller = ua_caller or _DEFAULT_UA_CALLER
+        self.auto_lang = self.ua_caller.lang_for(name, template)
+        self.default_lang = default_lang.strip() or self.auto_lang
         host = urllib.parse.urlparse(template).netloc.lower()
         self.root = registrable_domain(host, multi_tlds)
         self.supports_paging = any(
@@ -486,12 +590,12 @@ class HtmlSearchEngine:
         )
 
     def next_headers(self) -> dict[str, str]:
-        """Siapkan header User-Agent (desktop/mobile) & Accept-Language profil engine."""
-        return self.ua_caller.build_headers(self.name)
+        """Siapkan header User-Agent (desktop/mobile) & Accept-Language ISO sesuai engine."""
+        return self.ua_caller.build_headers(self.name, self.template)
 
     def _build_url(self, q: str, page: int, lang: str) -> str:
         offset = self.start_offset + (page - 1) * self.step
-        eff_lang = self.default_lang or lang or "id"
+        eff_lang = self.default_lang or self.auto_lang or lang or "id"
         return (
             self.template.replace("{q}", urllib.parse.quote_plus(q))
             .replace("{lang}", urllib.parse.quote_plus(eff_lang))
@@ -500,6 +604,14 @@ class HtmlSearchEngine:
             .replace("{offset}", str(offset))
             .replace("{offset1}", str(offset + 1))
         )
+
+    def _parse_html_response(self, raw_html: str) -> SearchResult:
+        if detect_serp_block(raw_html, self.waf_signatures):
+            return "blocked", []
+        hits = _extract_serp_hits_dom(
+            raw_html, self.name, self.root, self.multi_tlds
+        )
+        return "ok", hits
 
     def search(
         self, http, q: str, page: int, deadline_ts: float, lang: str
@@ -512,45 +624,30 @@ class HtmlSearchEngine:
             timeout=self.timeout,
             max_bytes=450_000,
             deadline_ts=deadline_ts,
+            headers=self.next_headers(),
+            tier="auto",
         )
         if not r.ok:
             return r.kind, []
-        if detect_serp_block(r.text, self.waf_signatures):
-            return "blocked", []
+        return self._parse_html_response(r.text)
 
-        seen: set[str] = set()
-        hits: list[SearchHit] = []
-        for m in RE_A.finditer(r.text):
-            href, inner = m.group(1), m.group(2)
-            u = decode_serp_url(href)
-            if not u or u in seen:
-                continue
+    async def asearch(
+        self, http, q: str, page: int, deadline_ts: float, lang: str
+    ) -> SearchResult:
+        if page > 1 and not self.supports_paging:
+            return "ok", []
 
-            p = urllib.parse.urlparse(u)
-            reg = registrable_domain(p.netloc.lower(), self.multi_tlds)
-            if not reg or reg == self.root or reg in ENGINE_NOISE_DOMAINS:
-                continue
-
-            path_lower = p.path.lower()
-            if any(path_lower.endswith(ext) for ext in STATIC_ASSET_EXTS):
-                continue
-
-            title = strip_tags(inner)[:180]
-            if (
-                len(title) < 3
-                or title.isdigit()
-                or title.lower() in JUNK_ANCHOR_TEXTS
-                or not any(ch.isalnum() for ch in title)
-            ):
-                continue
-
-            seen.add(u)
-            snippet = _extract_trailing_snippet(r.text, m.end(), title)
-            hits.append(
-                SearchHit(url=u, title=title, snippet=snippet, engine=self.name)
-            )
-
-        return "ok", hits
+        r = await http.aget(
+            self._build_url(q, page, lang),
+            timeout=self.timeout,
+            max_bytes=450_000,
+            deadline_ts=deadline_ts,
+            headers=self.next_headers(),
+            tier="auto",
+        )
+        if not r.ok:
+            return r.kind, []
+        return self._parse_html_response(r.text)
 
 
 class EnginePool:
@@ -563,6 +660,7 @@ class EnginePool:
         max_empty_tries: int = 3,
         max_engines_per_query: int = 5,
         stop_after_good_hits: int = 12,
+        category_bias: dict[str, list[str]] | None = None,
         ua_caller: UACaller | None = None,
     ):
         self._lock = threading.Lock()
@@ -572,6 +670,11 @@ class EnginePool:
         self.max_empty_tries = max(1, max_empty_tries)
         self.max_engines_per_query = max(1, int(max_engines_per_query))
         self.stop_after_good_hits = max(1, int(stop_after_good_hits))
+        self.category_bias = {
+            k.lower(): [str(x).strip() for x in v]
+            for k, v in (category_bias or {}).items()
+            if isinstance(v, list)
+        }
         self.ua_caller = ua_caller or _DEFAULT_UA_CALLER
         self.disabled_at: dict[str, float] = {e.name: 0.0 for e in engines}
         self.empty_streak: dict[str, int] = {e.name: 0 for e in engines}
@@ -593,13 +696,12 @@ class EnginePool:
         with self._lock:
             self.disabled_at[name] = time.monotonic()
 
-    def _pick_order(self) -> list:
+    def _pick_order(self, cat: str = "") -> list:
         now = time.monotonic()
         with self._lock:
             if not self.engines:
                 return []
 
-            # Pemulihan dinamis berbasis waktu berjalan (non-fixed)
             runtime_elapsed = max(1.0, now - self._started_at)
             recovery_window = max(25.0, min(300.0, runtime_elapsed * 0.25))
             for e in self.engines:
@@ -611,7 +713,6 @@ class EnginePool:
                 e for e in self.engines if self.disabled_at.get(e.name, 0.0) == 0.0
             ]
 
-            # Jaga lantai minimal pool agar tidak bias ke segelintir engine saja
             min_active = min(len(self.engines), max(self.max_engines_per_query, 4))
             if len(alive) < min_active:
                 disabled = [
@@ -624,7 +725,13 @@ class EnginePool:
 
             random.shuffle(alive)
 
-            # Switch pasti: hindari engine pembuka yang sama persis dengan eksekusi terakhir
+            # Dorong engine rekomendasi kategori (category_bias) ke depan tanpa menghilangkan variasi
+            biased_names = set(self.category_bias.get(cat.lower(), []))
+            if biased_names:
+                preferred = [e for e in alive if e.name in biased_names]
+                others = [e for e in alive if e.name not in biased_names]
+                alive = preferred + others
+
             if len(alive) > 1 and alive[0].name == self._last_engine_name:
                 swap_idx = random.randrange(1, len(alive))
                 alive[0], alive[swap_idx] = alive[swap_idx], alive[0]
@@ -632,9 +739,16 @@ class EnginePool:
             return alive[: self.max_engines_per_query]
 
     def search(
-        self, http, q: str, page: int, deadline_ts: float, lang: str
+        self,
+        http,
+        q: str,
+        page: int,
+        deadline_ts: float,
+        lang: str,
+        *,
+        cat: str = "",
     ) -> list[SearchHit]:
-        order = self._pick_order()
+        order = self._pick_order(cat)
         collected: list[SearchHit] = []
         seen_urls: set[str] = set()
 
@@ -647,7 +761,51 @@ class EnginePool:
 
             kind, hits = e.search(http, q, page, deadline_ts, lang)
             if kind != "ok":
-                # Break -> Matikan -> Langsung switch ke sisa engine
+                self._trip_engine(e.name)
+                continue
+
+            if hits:
+                with self._lock:
+                    self.empty_streak[e.name] = 0
+                for h in hits:
+                    if h.url not in seen_urls:
+                        seen_urls.add(h.url)
+                        collected.append(h)
+                if len(collected) >= self.stop_after_good_hits:
+                    break
+            elif page == 1:
+                with self._lock:
+                    self.empty_streak[e.name] = self.empty_streak.get(e.name, 0) + 1
+                    if self.empty_streak[e.name] >= self.max_empty_tries:
+                        self.disabled_at[e.name] = time.monotonic()
+                        self.empty_streak[e.name] = 0
+
+        return collected
+
+    async def asearch(
+        self,
+        http,
+        q: str,
+        page: int,
+        deadline_ts: float,
+        lang: str,
+        *,
+        cat: str = "",
+    ) -> list[SearchHit]:
+        """Versi asinkron pencarian multi-engine dengan circuit breaker otomatis."""
+        order = self._pick_order(cat)
+        collected: list[SearchHit] = []
+        seen_urls: set[str] = set()
+
+        for e in order:
+            if time.monotonic() >= deadline_ts - 0.5:
+                break
+            with self._lock:
+                self.last_used[e.name] = time.monotonic()
+                self._last_engine_name = e.name
+
+            kind, hits = await e.asearch(http, q, page, deadline_ts, lang)
+            if kind != "ok":
                 self._trip_engine(e.name)
                 continue
 
@@ -752,6 +910,7 @@ def build_engine_pool(
         max_empty_tries=int(ec.get("max_empty_tries", 3)),
         max_engines_per_query=int(ec.get("max_engines_per_query", 5)),
         stop_after_good_hits=int(ec.get("stop_after_good_hits", 12)),
+        category_bias=ec.get("category_bias"),
         ua_caller=ua_caller,
     )
 
