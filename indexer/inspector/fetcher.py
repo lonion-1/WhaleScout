@@ -551,7 +551,7 @@ class SimpleHttpClient:
                     )
                 finally:
                     try:
-                        await resp.aclose()
+                        resp.aclose()
                     except Exception:
                         pass
 
