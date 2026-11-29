@@ -731,10 +731,12 @@ class SimpleHttpClient:
                         if skip_resp is not None:
                             return skip_resp
                         ct = ct_raw.lower().split(";", 1)[0].strip()
-                        chunks, binary_sniff, timed_out_empty = (
-                            await self._read_body_async(
-                                resp.aiter_bytes(65536), ct, max_bytes, deadline_ts
-                            )
+                        (
+                            chunks,
+                            binary_sniff,
+                            timed_out_empty,
+                        ) = await self._read_body_async(
+                            resp.aiter_bytes(65536), ct, max_bytes, deadline_ts
                         )
                         out = self._finalize_chunks(
                             chunks,
@@ -865,13 +867,15 @@ class SimpleHttpClient:
                             return skip_resp
                         ct = ct_raw.lower().split(";", 1)[0].strip()
                         try:
-                            chunks, binary_sniff, timed_out_empty = (
-                                await self._read_body_async(
-                                    resp.aiter_content(chunk_size=65536),
-                                    ct,
-                                    max_bytes,
-                                    deadline_ts,
-                                )
+                            (
+                                chunks,
+                                binary_sniff,
+                                timed_out_empty,
+                            ) = await self._read_body_async(
+                                resp.aiter_content(chunk_size=65536),
+                                ct,
+                                max_bytes,
+                                deadline_ts,
                             )
                         except _CURL_EXC as e:
                             self._record_host(host, False)
