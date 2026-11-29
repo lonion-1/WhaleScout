@@ -13,10 +13,10 @@ on:
         description: 'Batasi kategori (koma, mis. comic,film,judol). Kosong = semua'
         type: string
         default: ''
-      cats:
+      min_req:
         description: 'Batasi jumlah autosuggest (default 180)'
         type: string
-        default: ''
+        default: '180'
       dry_run:
         description: 'Dry-run (tidak menulis file apa pun)'
         type: boolean
@@ -148,8 +148,10 @@ jobs:
         env:
           DRY_RUN: ${{ inputs.dry_run }}
           CATS: ${{ inputs.cats }}
+          MIN_REQ: ${{ inputs.min_req }}
         run: |
-          ARGS=(--config-dir config --min-req 180)
+          SUGGEST_LIMIT="${MIN_REQ:-180}"
+          ARGS=(--config-dir config --min-req "$SUGGEST_LIMIT")
 
           if [ -n "$CATS" ]; then
             ARGS+=(--cats "$CATS")
@@ -158,7 +160,7 @@ jobs:
             ARGS+=(--dry-run)
           fi
 
-          echo "[START] Menjalankan indexer.harvest.auto_seed..."
+          echo "[START] Menjalankan indexer.harvest.auto_seed (min-req: ${SUGGEST_LIMIT})..."
           python3 -u -m indexer.harvest.auto_seed "${ARGS[@]}"
           
       - name: Jalankan Front-Gate Web Indexer
