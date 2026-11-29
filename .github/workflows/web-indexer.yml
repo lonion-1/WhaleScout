@@ -13,6 +13,10 @@ on:
         description: 'Batasi kategori (koma, mis. comic,film,judol). Kosong = semua'
         type: string
         default: ''
+      cats:
+        description: 'Batasi jumlah autosuggest (default 180)'
+        type: string
+        default: ''
       dry_run:
         description: 'Dry-run (tidak menulis file apa pun)'
         type: boolean
@@ -140,7 +144,23 @@ jobs:
           fi
           mkdir -p .cache/webindex
 
-      #
+      - name: Autocomplete Queries Suggest
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          CATS: ${{ inputs.cats }}
+        run: |
+          ARGS=(--config-dir config --min-req 180)
+
+          if [ -n "$CATS" ]; then
+            ARGS+=(--cats "$CATS")
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+
+          echo "[START] Menjalankan indexer.harvest.auto_seed..."
+          python3 -u -m indexer.harvest.auto_seed "${ARGS[@]}"
+          
       - name: Jalankan Front-Gate Web Indexer
         env:
           MINS: ${{ inputs.minutes }}
