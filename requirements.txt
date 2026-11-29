@@ -1,1 +1,5 @@
 curl_cffi>=0.10.0
+httpx
+curl_cffi
+selectolax
+beautifulsoup4
