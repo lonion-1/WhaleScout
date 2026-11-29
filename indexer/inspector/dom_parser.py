@@ -1,7 +1,7 @@
 # Copyright (c) 2026 EazyWhale (https://github.com/lonion-1)
 # SPDX-License-Identifier: MIT
 """Whole-Page 5-Zone DOM Parser (Python 3.14+):
-- Menggunakan selectolax (Lexbor C parser) sebagai mesin DOM utama agar kebal terhadap
+- Menggunakan selectolax.lexbor (LexborHTMLParser) sebagai mesin DOM utama agar kebal terhadap
   atribut tanpa kutip, urutan atribut dibalik, maupun tag HTML rusak.
 - Menggunakan beautifulsoup4 sebagai fallback otomatis bila markup terlalu rusak.
 """
@@ -12,7 +12,7 @@ import re
 import urllib.parse
 
 from bs4 import BeautifulSoup
-from selectolax.parser import HTMLParser
+from selectolax.lexbor import LexborHTMLParser
 
 from ..models import PageZones
 from ..text_utils import norm_space, strip_tags
@@ -66,7 +66,7 @@ def _extract_img_tokens(src: str) -> str:
 
 
 def _parse_with_selectolax(raw: str, final_url: str, base_host: str) -> PageZones:
-    tree = HTMLParser(raw)
+    tree = LexborHTMLParser(raw)
 
     # 1. Ekstrak JSON-LD & jejak skrip inline sebelum node <script> dibuang
     jsonld_types: set[str] = set()
@@ -107,7 +107,9 @@ def _parse_with_selectolax(raw: str, final_url: str, base_host: str) -> PageZone
                 metas.append(content)
     meta_txt = norm_space(" ".join(metas))[:600]
 
-    h12_parts = [norm_space(h.text(separator=" ")) for h in tree.css("h1, h2")[:8]]
+    h12_parts = [
+        norm_space(h.text(separator=" ")) for h in tree.css("h1, h2")[:8]
+    ]
     h12_txt = norm_space(" ".join(p for p in h12_parts if p))[:400]
     head_text = norm_space(f"{title} {meta_txt} {h12_txt}")
 
@@ -378,7 +380,7 @@ def _parse_with_bs4(raw: str, final_url: str, base_host: str) -> PageZones:
 
 
 def parse_html_zones(raw_html: str, final_url: str) -> PageZones:
-    """Bedah HTML utuh menjadi 5 zona dengan selectolax (fallback beautifulsoup4)."""
+    """Bedah HTML utuh menjadi 5 zona dengan LexborHTMLParser (fallback beautifulsoup4)."""
     raw = (raw_html or "")[:400_000]
     base_host = (
         (urllib.parse.urlparse(final_url).hostname or "").lower().removeprefix("www.")
@@ -388,11 +390,7 @@ def parse_html_zones(raw_html: str, final_url: str) -> PageZones:
 
     try:
         zones = _parse_with_selectolax(raw, final_url, base_host)
-        if (
-            not zones.full_text
-            and not zones.internal_links
-            and not zones.outbound_links
-        ):
+        if not zones.full_text and not zones.internal_links and not zones.outbound_links:
             return _parse_with_bs4(raw, final_url, base_host)
         return zones
     except Exception:
