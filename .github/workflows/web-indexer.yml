@@ -40,17 +40,23 @@ jobs:
       - name: Cek ketersediaan token untuk mengambil
         id: vault_check
         env:
-          VAULT_TOKEN: ${{ secrets.BINGO }}
+          BINGO_TOKEN: ${{ secrets.BINGO }}
+          VAULT_TOKEN: ${{ secrets.SECRET_VAULT }}
         run: |
-          # Gunakan $VAULT_TOKEN sesuai nama di env
-          if [ -n "$VAULT_TOKEN" ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
+          if [ -n "$BINGO_TOKEN" ]; then
+            echo "config_available=true" >> "$GITHUB_OUTPUT"
           else
-            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "config_available=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ -n "$VAULT_TOKEN" ]; then
+            echo "vault_available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "vault_available=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Ambil konfigurasi privat dari EazyVault
-        if: steps.vault_check.outputs.available == 'true'
+        if: steps.vault_check.outputs.config_available == 'true'
         uses: actions/checkout@v4
         with:
           repository: lonion-1/EazyVault
@@ -178,17 +184,17 @@ jobs:
           path: .cache/webindex
           key: webindex-v2-${{ github.run_id }}
 
-      - name: Simpan kandidat ke Vault (Private)
-        if: ${{ !inputs.dry_run && steps.vault_check.outputs.available == 'true' }}
+            - name: Simpan kandidat ke Vault (Private)
+        if: ${{ !inputs.dry_run && steps.vault_check.outputs.vault_available == 'true' }}
         env:
-          VAULT_TOKEN: ${{ secrets.BINGO }}
+          VAULT_TOKEN: ${{ secrets.SECRET_VAULT }}
         run: |
           if [ ! -d "Candidates" ]; then
             echo "[INFO] Folder Candidates tidak ditemukan, tidak ada yang di-commit."
             exit 0
           fi
 
-          git clone "https://x-access-token:${BINGO}@github.com/lonion-1/Vault.git" _vault_out
+          git clone "https://x-access-token:${VAULT_TOKEN}@github.com/lonion-1/Vault.git" _vault_out
           
           mkdir -p _vault_out/Candidates
           cp -rf Candidates/* _vault_out/Candidates/
