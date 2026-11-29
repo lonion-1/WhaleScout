@@ -107,9 +107,7 @@ def _parse_with_selectolax(raw: str, final_url: str, base_host: str) -> PageZone
                 metas.append(content)
     meta_txt = norm_space(" ".join(metas))[:600]
 
-    h12_parts = [
-        norm_space(h.text(separator=" ")) for h in tree.css("h1, h2")[:8]
-    ]
+    h12_parts = [norm_space(h.text(separator=" ")) for h in tree.css("h1, h2")[:8]]
     h12_txt = norm_space(" ".join(p for p in h12_parts if p))[:400]
     head_text = norm_space(f"{title} {meta_txt} {h12_txt}")
 
@@ -390,7 +388,11 @@ def parse_html_zones(raw_html: str, final_url: str) -> PageZones:
 
     try:
         zones = _parse_with_selectolax(raw, final_url, base_host)
-        if not zones.full_text and not zones.internal_links and not zones.outbound_links:
+        if (
+            not zones.full_text
+            and not zones.internal_links
+            and not zones.outbound_links
+        ):
             return _parse_with_bs4(raw, final_url, base_host)
         return zones
     except Exception:
