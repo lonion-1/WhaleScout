@@ -1,11 +1,9 @@
 # Copyright (c) 2026 EazyWhale (https://github.com/lonion-1)
 # SPDX-License-Identifier: MIT
-"""Contrastive 4-Pillar Gatekeeper (Legal vs. Illegal):
-- Menimbang Bukti Legal (RS, toko, berita, kampus, platform resmi) vs Bukti Ilegal across 4 pilar.
+"""Contrastive 4-Pillar Gatekeeper (Legal vs. Illegal — Python 3.14+):
+- Menimbang Bukti Legal (RS, toko, berita, kampus, platform resmi, legal_overlay) vs Bukti Ilegal across 4 pilar.
 - Mendukung Adaptive +1 Sample Page Probe saat halaman depan disamarkan atau meragukan.
 """
-
-from __future__ import annotations
 
 import re
 import urllib.parse
@@ -87,6 +85,15 @@ def evaluate_legal(
             res.has_passive_news_context = True
             res.score += min(4, len(news_hits) * 2)
             res.reasons.append(f"legal:news_context({len(news_hits)})")
+
+    if lcfg.re_benign_markers:
+        identity_blob = f"{zones.head_text} {zones.footer_text}".lower()
+        benign_hits = {
+            m.group(0).lower() for m in lcfg.re_benign_markers.finditer(identity_blob)
+        }
+        if len(benign_hits) >= 2:
+            res.score += min(3, len(benign_hits))
+            res.reasons.append(f"legal:benign_overlay({len(benign_hits)})")
 
     footer_and_tail = f"{zones.footer_text} {zones.main_text[-3000:]}"
     if RE_CORP_ENTITY.search(footer_and_tail):
@@ -216,7 +223,7 @@ def evaluate_category_pillars(
         if registrable_domain(urllib.parse.urlparse(src).hostname or "", cfg.multi_tlds)
         not in ("", domain)
     ]
-    if rule.name in ("film", "porn") and ext_iframes:
+    if rule.name in ("film", "porn", "sport", "anime") and ext_iframes:
         p3_pts += 2
         cs.reasons.append(f"P3:ext_iframe({len(ext_iframes)})")
 
@@ -329,10 +336,14 @@ def decide_gate_verdict(
     )
     legal = evaluate_legal(cfg, domain, zones)
 
+    active_rules = [r for r in cfg.categories.values() if r.enabled]
+    if not active_rules:
+        active_rules = list(cfg.categories.values())
+
     best_cs: CategoryScore | None = None
     best_rule: CategoryRule | None = None
 
-    for cname, rule in cfg.categories.items():
+    for rule in active_rules:
         cs = evaluate_category_pillars(
             cfg, domain, zones, legal, rule, hint_cat=hint_cat
         )
@@ -343,7 +354,17 @@ def decide_gate_verdict(
             best_cs = cs
             best_rule = rule
 
-    assert best_cs is not None and best_rule is not None
+    if best_cs is None or best_rule is None:
+        return GateVerdict(
+            decision="REJECT",
+            domain=domain,
+            landing_url=zones.final_url,
+            legal_score=legal.score,
+            legal_reasons=legal.reasons,
+            probed_subpage=probed_url,
+            title=zones.title,
+        )
+
     out_doms = _collect_outbound_domains(cfg, domain, zones)
 
     has_strong_anatomy = (
