@@ -116,9 +116,7 @@ class UACaller:
             return cls._from_ua_dict(embedded)
 
         # 2. Jika dict yang dikirim langsung merupakan struktur ua_profiles.toml
-        if "user_agents" in cfg and (
-            "locale_rules" in cfg or "locale_defaults" in cfg
-        ):
+        if "user_agents" in cfg and ("locale_rules" in cfg or "locale_defaults" in cfg):
             return cls._from_ua_dict(cfg)
 
         # 3. Coba muat langsung dari berkas independen ua_profiles.toml
@@ -252,7 +250,8 @@ class UACaller:
                 fnmatch.fnmatchcase(base_name, pat) for pat in rule.match_names
             )
             dom_hit = bool(host) and any(
-                host == d.lstrip(".") or host.endswith(d if d.startswith(".") else f".{d}")
+                host == d.lstrip(".")
+                or host.endswith(d if d.startswith(".") else f".{d}")
                 for d in rule.match_domains
             )
             if name_hit or dom_hit:
