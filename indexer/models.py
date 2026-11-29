@@ -1,13 +1,11 @@
 # Copyright (c) 2026 EazyWhale (https://github.com/lonion-1)
 # SPDX-License-Identifier: MIT
-"""Model data terpadu untuk seluruh alur Front-Gate Indexer."""
-
-from __future__ import annotations
+"""Model data terpadu untuk seluruh alur Front-Gate Indexer (Python 3.14+)."""
 
 from dataclasses import dataclass, field
 
 
-@dataclass
+@dataclass(slots=True)
 class Lead:
     """Satu entri antrean URL/domain yang akan diperiksa di Front Gate."""
 
@@ -19,7 +17,7 @@ class Lead:
     snippet: str = ""
 
 
-@dataclass
+@dataclass(slots=True)
 class PageZones:
     """Hasil pembedahan 5 zona halaman HTML utuh."""
 
@@ -44,7 +42,7 @@ class PageZones:
     script_markers: str = ""
 
 
-@dataclass
+@dataclass(slots=True)
 class LegalAssessment:
     """Hasil evaluasi kontra-bukti entitas sah (Legal Profiles)."""
 
@@ -55,7 +53,7 @@ class LegalAssessment:
     has_passive_news_context: bool = False
 
 
-@dataclass
+@dataclass(slots=True)
 class CategoryScore:
     """Evaluasi 4 pilar untuk satu kategori target tertentu."""
 
@@ -65,7 +63,7 @@ class CategoryScore:
     reasons: list[str] = field(default_factory=list)
 
 
-@dataclass
+@dataclass(slots=True)
 class GateVerdict:
     """Keputusan akhir Front-Gate Indexer untuk satu domain."""
 
