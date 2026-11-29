@@ -3,11 +3,12 @@
 """Hybrid Tiered HTTP Fetcher (Python 3.14+):
 - Tier 1 (fast): httpx (sinkron & AsyncClient per-loop) untuk API ringan & SERP polos.
 - Tier 2 (stealth): curl_cffi (TLS/HTTP2 impersonate) untuk WAF/Cloudflare & inspeksi target.
-- Auto-eskalasi otomatis dari httpx -> curl_cffi saat terkena blokir (401/403/429/451) atau TLS error.
+- Auto-eskalasi otomatis dari httpx -> curl_cffi saat terkena blokir (401/403/429/451) atau error TLS/socket.
 - SSRF guard per-hop, DNS pinning (CURLOPT_RESOLVE & httpx sni_hostname), dan memory spike guard.
 """
 
 import asyncio
+import inspect
 import ipaddress
 import socket
 import threading
@@ -551,7 +552,9 @@ class SimpleHttpClient:
                     )
                 finally:
                     try:
-                        resp.aclose()
+                        closer = resp.aclose()
+                        if inspect.isawaitable(closer):
+                            await closer
                     except Exception:
                         pass
 
