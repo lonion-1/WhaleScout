@@ -142,7 +142,9 @@ def _build_pinned_httpx_target(
     pinned_url = urllib.parse.urlunparse(
         (parsed.scheme, netloc, parsed.path or "/", parsed.params, parsed.query, "")
     )
-    req_headers: dict[str, str] = {"Host": f"{host}:{port}" if port != default_port else host}
+    req_headers: dict[str, str] = {
+        "Host": f"{host}:{port}" if port != default_port else host
+    }
     if headers:
         req_headers.update(headers)
     extensions = {"sni_hostname": host} if parsed.scheme == "https" else {}
@@ -274,7 +276,9 @@ class SimpleHttpClient:
 
     def _resolve_and_validate_hop(
         self, current_url: str, hop: int
-    ) -> tuple[FetchResponse | None, urllib.parse.ParseResult | None, str, int, list[str]]:
+    ) -> tuple[
+        FetchResponse | None, urllib.parse.ParseResult | None, str, int, list[str]
+    ]:
         parsed = urllib.parse.urlparse(current_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             self._bump("ssrf_redirect" if hop > 0 else "ssrf_initial")
@@ -284,21 +288,45 @@ class SimpleHttpClient:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
 
         if self.is_tripped(host):
-            return FetchResponse(False, "skipped", 0, current_url, ""), None, host, port, []
+            return (
+                FetchResponse(False, "skipped", 0, current_url, ""),
+                None,
+                host,
+                port,
+                [],
+            )
 
         if _is_ip_literal(host):
             if _is_private_or_reserved_ip(host):
                 self._bump("ssrf_redirect" if hop > 0 else "ssrf_initial")
-                return FetchResponse(False, "ssrf", 0, current_url, ""), None, host, port, []
+                return (
+                    FetchResponse(False, "ssrf", 0, current_url, ""),
+                    None,
+                    host,
+                    port,
+                    [],
+                )
             return None, parsed, host, port, [host]
 
         ips = self._dns.resolve(host)
         if not ips:
             self._record_host(host, False)
-            return FetchResponse(False, "gone", 0, current_url, ""), None, host, port, []
+            return (
+                FetchResponse(False, "gone", 0, current_url, ""),
+                None,
+                host,
+                port,
+                [],
+            )
         if any(_is_private_or_reserved_ip(ip) for ip in ips):
             self._bump("ssrf_redirect" if hop > 0 else "ssrf_initial")
-            return FetchResponse(False, "ssrf", 0, current_url, ""), None, host, port, []
+            return (
+                FetchResponse(False, "ssrf", 0, current_url, ""),
+                None,
+                host,
+                port,
+                [],
+            )
 
         return None, parsed, host, port, ips
 
@@ -433,7 +461,9 @@ class SimpleHttpClient:
                 try:
                     if final_status in (404, 410):
                         self._record_host(host, False)
-                        return FetchResponse(False, "gone", final_status, current_url, "")
+                        return FetchResponse(
+                            False, "gone", final_status, current_url, ""
+                        )
                     if final_status in (401, 403, 429, 451):
                         self._record_host(host, False)
                         return FetchResponse(
