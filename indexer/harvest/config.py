@@ -1,20 +1,15 @@
 # Copyright (c) 2026 EazyWhale (https://github.com/lonion-1)
 # SPDX-License-Identifier: MIT
-"""Loader untuk config/auto_suggest.toml."""
-
-from __future__ import annotations
+"""Loader Python 3.14+ untuk config/auto_suggest.toml."""
 
 import os
 import time
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-try:
-    import tomllib  # Python 3.11+
-except ModuleNotFoundError:  # pragma: no cover
-    import tomli as tomllib  # type: ignore
-
+from ..discovery.ua_caller import UACaller
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -29,7 +24,7 @@ _FALLBACK_REL_PATHS: tuple[Path, ...] = (
 
 
 def _resolve_config_path(path: str | Path | None = None) -> Path:
-    """Cari lokasi file auto_suggest.toml dari argumen, env, CWD, atau ROOT repo."""
+    """Cari lokasi berkas auto_suggest.toml dari argumen, env, CWD, atau ROOT repo."""
     if path is not None:
         return Path(path)
 
@@ -46,7 +41,7 @@ def _resolve_config_path(path: str | Path | None = None) -> Path:
     return DEFAULT_CONFIG_PATH
 
 
-@dataclass(frozen=True)
+@dataclass(slots=True, frozen=True)
 class HarvestConfig:
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -57,10 +52,15 @@ class HarvestConfig:
 
     @property
     def ua_pool(self) -> list[str]:
-        return self.http.get("UserAgents", {}).get("pool", [])
+        """Gunakan pool desktop dari ua_profiles.toml jika diaktifkan, atau fallback ke auto_suggest.toml."""
+        local_pool = list(self.http.get("UserAgents", {}).get("pool", []))
+        caller = UACaller.from_toml()
+        if caller.share_desktop_with_autosuggest and len(caller.desktop_uas) > 1:
+            return list(dict.fromkeys(list(caller.desktop_uas) + local_pool))
+        return local_pool or list(caller.desktop_uas)
 
     @property
-    def providers(self) -> dict[str, dict]:
+    def providers(self) -> dict[str, dict[str, Any]]:
         return {
             k: v
             for k, v in self.raw.get("Provider", {}).items()
