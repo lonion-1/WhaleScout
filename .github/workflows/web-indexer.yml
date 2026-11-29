@@ -125,7 +125,6 @@ jobs:
           echo "[INFO] Isi config/: $(ls -1 config)"
           echo "[INFO] Isi config/categories/: $(ls -1 config/categories)"
 
-
       - name: Pulihkan cache indeks
         uses: actions/cache/restore@v4
         with:
@@ -176,7 +175,7 @@ jobs:
 
           echo "[START] Menjalankan scripts.web_indexer (budget: ${BUDGET_MINS}m)..."
           python3 -u -m scripts.web_indexer "${ARGS[@]}"
-          
+
       - name: Simpan cache indeks
         if: always() && !inputs.dry_run
         uses: actions/cache/save@v4
@@ -184,7 +183,7 @@ jobs:
           path: .cache/webindex
           key: webindex-v2-${{ github.run_id }}
 
-            - name: Simpan kandidat ke Vault (Private)
+      - name: Simpan kandidat ke Vault (Private)
         if: ${{ !inputs.dry_run && steps.vault_check.outputs.vault_available == 'true' }}
         env:
           VAULT_TOKEN: ${{ secrets.SECRET_VAULT }}
@@ -195,7 +194,7 @@ jobs:
           fi
 
           git clone "https://x-access-token:${VAULT_TOKEN}@github.com/lonion-1/Vault.git" _vault_out
-          
+
           mkdir -p _vault_out/Candidates
           cp -rf Candidates/* _vault_out/Candidates/
 
