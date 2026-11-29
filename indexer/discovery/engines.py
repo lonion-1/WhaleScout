@@ -608,9 +608,7 @@ class HtmlSearchEngine:
     def _parse_html_response(self, raw_html: str) -> SearchResult:
         if detect_serp_block(raw_html, self.waf_signatures):
             return "blocked", []
-        hits = _extract_serp_hits_dom(
-            raw_html, self.name, self.root, self.multi_tlds
-        )
+        hits = _extract_serp_hits_dom(raw_html, self.name, self.root, self.multi_tlds)
         return "ok", hits
 
     def search(
