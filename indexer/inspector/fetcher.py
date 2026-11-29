@@ -19,9 +19,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 import httpx
-from curl_cffi import CurlOpt
-from curl_cffi.requests import AsyncSession, Session
-from curl_cffi.requests.exceptions import RequestsError
+from curl_cffi import CurlError, CurlOpt
+from curl_cffi.requests import AsyncSession, RequestException, Session
+
+# Tangkap error jaringan curl_cffi lintas versi (RequestException & CurlError)
+_CURL_EXC: tuple[type[Exception], ...] = (RequestException, CurlError)
 
 # Kode libcurl (stabil lintas versi)
 _CURLE_COULDNT_RESOLVE_HOST = 6
@@ -142,9 +144,7 @@ def _build_pinned_httpx_target(
     pinned_url = urllib.parse.urlunparse(
         (parsed.scheme, netloc, parsed.path or "/", parsed.params, parsed.query, "")
     )
-    req_headers: dict[str, str] = {
-        "Host": f"{host}:{port}" if port != default_port else host
-    }
+    req_headers: dict[str, str] = {"Host": f"{host}:{port}" if port != default_port else host}
     if headers:
         req_headers.update(headers)
     extensions = {"sni_hostname": host} if parsed.scheme == "https" else {}
@@ -276,9 +276,7 @@ class SimpleHttpClient:
 
     def _resolve_and_validate_hop(
         self, current_url: str, hop: int
-    ) -> tuple[
-        FetchResponse | None, urllib.parse.ParseResult | None, str, int, list[str]
-    ]:
+    ) -> tuple[FetchResponse | None, urllib.parse.ParseResult | None, str, int, list[str]]:
         parsed = urllib.parse.urlparse(current_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             self._bump("ssrf_redirect" if hop > 0 else "ssrf_initial")
@@ -288,45 +286,21 @@ class SimpleHttpClient:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
 
         if self.is_tripped(host):
-            return (
-                FetchResponse(False, "skipped", 0, current_url, ""),
-                None,
-                host,
-                port,
-                [],
-            )
+            return FetchResponse(False, "skipped", 0, current_url, ""), None, host, port, []
 
         if _is_ip_literal(host):
             if _is_private_or_reserved_ip(host):
                 self._bump("ssrf_redirect" if hop > 0 else "ssrf_initial")
-                return (
-                    FetchResponse(False, "ssrf", 0, current_url, ""),
-                    None,
-                    host,
-                    port,
-                    [],
-                )
+                return FetchResponse(False, "ssrf", 0, current_url, ""), None, host, port, []
             return None, parsed, host, port, [host]
 
         ips = self._dns.resolve(host)
         if not ips:
             self._record_host(host, False)
-            return (
-                FetchResponse(False, "gone", 0, current_url, ""),
-                None,
-                host,
-                port,
-                [],
-            )
+            return FetchResponse(False, "gone", 0, current_url, ""), None, host, port, []
         if any(_is_private_or_reserved_ip(ip) for ip in ips):
             self._bump("ssrf_redirect" if hop > 0 else "ssrf_initial")
-            return (
-                FetchResponse(False, "ssrf", 0, current_url, ""),
-                None,
-                host,
-                port,
-                [],
-            )
+            return FetchResponse(False, "ssrf", 0, current_url, ""), None, host, port, []
 
         return None, parsed, host, port, ips
 
@@ -436,7 +410,7 @@ class SimpleHttpClient:
                         stream=True,
                         timeout=(hop_connect, hop_total),
                     )
-                except RequestsError as e:
+                except _CURL_EXC as e:
                     if not _is_ssl_error(e):
                         self._record_host(host, False)
                         return self._map_curl_error(e, current_url)
@@ -450,7 +424,7 @@ class SimpleHttpClient:
                             timeout=(hop_connect, hop_total),
                             verify=False,
                         )
-                    except RequestsError as e2:
+                    except _CURL_EXC as e2:
                         self._record_host(host, False)
                         return self._map_curl_error(e2, current_url)
 
@@ -461,9 +435,7 @@ class SimpleHttpClient:
                 try:
                     if final_status in (404, 410):
                         self._record_host(host, False)
-                        return FetchResponse(
-                            False, "gone", final_status, current_url, ""
-                        )
+                        return FetchResponse(False, "gone", final_status, current_url, "")
                     if final_status in (401, 403, 429, 451):
                         self._record_host(host, False)
                         return FetchResponse(
@@ -539,7 +511,7 @@ class SimpleHttpClient:
                                 total += len(chunks[-1])
                                 if total >= max_bytes:
                                     break
-                        except RequestsError as e:
+                        except _CURL_EXC as e:
                             self._record_host(host, False)
                             return self._map_curl_error(e, final_url)
 
@@ -941,7 +913,7 @@ class SimpleHttpClient:
                         stream=True,
                         timeout=(hop_connect, hop_total),
                     )
-                except RequestsError as e:
+                except _CURL_EXC as e:
                     if not _is_ssl_error(e):
                         self._record_host(host, False)
                         return self._map_curl_error(e, current_url)
@@ -955,7 +927,7 @@ class SimpleHttpClient:
                             timeout=(hop_connect, hop_total),
                             verify=False,
                         )
-                    except RequestsError as e2:
+                    except _CURL_EXC as e2:
                         self._record_host(host, False)
                         return self._map_curl_error(e2, current_url)
 
@@ -1044,7 +1016,7 @@ class SimpleHttpClient:
                                 total += len(chunks[-1])
                                 if total >= max_bytes:
                                     break
-                        except RequestsError as e:
+                        except _CURL_EXC as e:
                             self._record_host(host, False)
                             return self._map_curl_error(e, final_url)
 
