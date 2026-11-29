@@ -1,465 +1,467 @@
 # Copyright (c) 2026 EazyWhale (https://github.com/lonion-1)
 # SPDX-License-Identifier: MIT
-"""Pembaca & validator konfigurasi TOML modular (indexer.toml + legal_profiles.toml + categories/*.toml).
-Mendukung tomllib, tomli, serta fallback parser TOML murni tanpa dependensi eksternal.
-"""
+"""Config Loader Python 3.14+ yang menyatukan seluruh TOML EazyVault ke 4-Pillar Gatekeeper."""
 
-from __future__ import annotations
-
-import ast
 import os
 import re
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-try:
-    import tomllib as _toml_mod
-except ModuleNotFoundError:
-    try:
-        import tomli as _toml_mod  # type: ignore[no-redef]
-    except ModuleNotFoundError:
-        _toml_mod = None  # type: ignore[assignment]
+from .text_utils import DEFAULT_MULTI_TLDS
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
-_RE_INLINE_GLOBAL_FLAG = re.compile(r"(?<!\\)(?:\\\\)*\(\?([aiLmsux]+)\)")
+_FALLBACK_CONFIG_DIRS: tuple[Path, ...] = (
+    Path("config"),
+    Path("_vault/config"),
+    Path("_vault/_config"),
+    Path("EazyVault/config"),
+)
+
+# File yang memiliki loader khusus / terpisah agar tidak menimpa tabel global [HTTP]
+_STANDALONE_TOMLS: frozenset[str] = frozenset({"auto_suggest.toml"})
 
 
 class ConfigError(Exception):
-    """Kesalahan struktur atau isi file konfigurasi TOML."""
+    """Kesalahan fatal saat memuat atau memvalidasi berkas konfigurasi TOML."""
 
 
-def _strip_toml_comment(line: str) -> str:
-    in_sq = False
-    in_dq = False
-    esc = False
-    out: list[str] = []
-    for ch in line:
-        if esc:
-            out.append(ch)
-            esc = False
-            continue
-        if ch == "\\" and in_dq:
-            out.append(ch)
-            esc = True
-            continue
-        if ch == '"' and not in_sq:
-            in_dq = not in_dq
-            out.append(ch)
-            continue
-        if ch == "'" and not in_dq:
-            in_sq = not in_sq
-            out.append(ch)
-            continue
-        if ch == "#" and not in_sq and not in_dq:
-            break
-        out.append(ch)
-    return "".join(out).strip()
-
-
-def _parse_toml_scalar(val: str):
-    v = val.strip()
-    if v == "true":
-        return True
-    if v == "false":
-        return False
-    if (v.startswith('"') and v.endswith('"')) or (
-        v.startswith("'") and v.endswith("'")
-    ):
-        return ast.literal_eval(v)
-    if re.fullmatch(r"[+-]?\d+", v):
-        return int(v)
-    if re.fullmatch(r"[+-]?\d+\.\d+", v):
-        return float(v)
-    if v.startswith("[") and v.endswith("]"):
-        inner = v[1:-1].strip()
-        if not inner:
-            return []
-        items = []
-        buf: list[str] = []
-        in_sq = False
-        in_dq = False
-        esc = False
-        for ch in inner:
-            if esc:
-                buf.append(ch)
-                esc = False
-                continue
-            if ch == "\\" and in_dq:
-                buf.append(ch)
-                esc = True
-                continue
-            if ch == '"' and not in_sq:
-                in_dq = not in_dq
-                buf.append(ch)
-                continue
-            if ch == "'" and not in_dq:
-                in_sq = not in_sq
-                buf.append(ch)
-                continue
-            if ch == "," and not in_sq and not in_dq:
-                tok = "".join(buf).strip()
-                if tok:
-                    items.append(_parse_toml_scalar(tok))
-                buf = []
-                continue
-            buf.append(ch)
-        last_tok = "".join(buf).strip()
-        if last_tok:
-            items.append(_parse_toml_scalar(last_tok))
-        return items
-    raise ConfigError(f"Nilai TOML tidak dikenali: {val!r}")
-
-
-def _parse_toml_fallback(raw_text: str) -> dict:
-    root: dict = {}
-    cur = root
-    lines = raw_text.splitlines()
-    i = 0
-    while i < len(lines):
-        line = _strip_toml_comment(lines[i])
-        i += 1
-        if not line:
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            sec_path = [
-                p.strip().strip('"').strip("'")
-                for p in line[1:-1].split(".")
-                if p.strip()
-            ]
-            cur = root
-            for part in sec_path:
-                cur = cur.setdefault(part, {})
-            continue
-        if "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        key = key.strip().strip('"').strip("'")
-        val = val.strip()
-        if val.startswith("[") and not val.endswith("]"):
-            chunks = [val]
-            while i < len(lines):
-                nxt = _strip_toml_comment(lines[i])
-                i += 1
-                if nxt:
-                    chunks.append(nxt)
-                    if nxt.endswith("]"):
-                        break
-            val = " ".join(chunks)
-        cur[key] = _parse_toml_scalar(val)
-    return root
-
-
-def _compile_literals(
-    words: list[str], word_boundary: bool = True
-) -> re.Pattern | None:
-    cleaned = [re.escape(w.strip().lower()) for w in (words or []) if w and w.strip()]
+def _compile_union(
+    patterns: list[str], word_boundary: bool = False
+) -> re.Pattern[str] | None:
+    cleaned = [p.strip() for p in patterns if p and p.strip()]
     if not cleaned:
         return None
-    joined = "|".join(sorted(set(cleaned), key=len, reverse=True))
-    pat = f"(?<!\\w)(?:{joined})(?!\\w)" if word_boundary else f"(?:{joined})"
-    return re.compile(pat, re.IGNORECASE)
-
-
-def _normalize_subpattern(pat: str) -> tuple[str, list[str]]:
-    """Tarik global flag (?i), (?m), (?s), dll. dari dalam sub-pola agar aman saat dibungkus (?:...)."""
-    found: list[str] = []
-
-    def _repl(m: re.Match) -> str:
-        full = m.group(0)
-        flag_chars = m.group(1)
-        prefix_bs = full[: full.index("(?")]
-        for ch in flag_chars:
-            if ch not in found:
-                found.append(ch)
-        return prefix_bs
-
-    stripped = _RE_INLINE_GLOBAL_FLAG.sub(_repl, pat)
-    return stripped, found
-
-
-def _compile_regexes(patterns: list[str], label: str) -> re.Pattern | None:
-    raw_cleaned = [p.strip() for p in (patterns or []) if p and p.strip()]
-    if not raw_cleaned:
-        return None
-
-    normalized_parts: list[str] = []
-    extra_flags: list[str] = []
-    for p in raw_cleaned:
-        norm_p, flags = _normalize_subpattern(p)
-        normalized_parts.append(norm_p)
-        for f in flags:
-            if f != "i" and f not in extra_flags:
-                extra_flags.append(f)
-
-    lead = f"(?{''.join(extra_flags)})" if extra_flags else ""
+    joined = "|".join(f"(?:{p})" for p in cleaned)
+    if word_boundary:
+        joined = rf"\b(?:{joined})\b"
     try:
-        return re.compile(
-            lead + "(?:(?:" + ")|(?:".join(normalized_parts) + "))", re.IGNORECASE
-        )
+        return re.compile(joined, re.IGNORECASE)
     except re.error as e:
-        raise ConfigError(f"Regex tidak valid di {label}: {e}") from e
+        raise ConfigError(f"Pola regex tidak valid ({e}): {joined[:120]}") from e
 
 
-@dataclass
-class LegalProfileRule:
+def _escape_keywords(words: list[str]) -> list[str]:
+    return [re.escape(w.strip()) for w in words if w and w.strip()]
+
+
+def _dedup_str_list(items: list[Any]) -> list[str]:
+    return list(dict.fromkeys(str(x).strip() for x in items if str(x).strip()))
+
+
+def _resolve_config_path(config_path: str | Path | None = None) -> Path:
+    if config_path is not None:
+        return Path(config_path)
+
+    env_path = os.environ.get("EAZY_INDEXER_CFG", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+
+    for base in (Path.cwd(), ROOT):
+        for rel in _FALLBACK_CONFIG_DIRS:
+            candidate = base / rel
+            if candidate.exists():
+                return candidate
+
+    return Path("config")
+
+
+@dataclass(slots=True)
+class LegalProfile:
     name: str
-    label: str
-    weight: int
-    official_domains: frozenset[str]
-    nav_paths: tuple[str, ...]
-    re_body_markers: re.Pattern | None
+    official_domains: list[str] = field(default_factory=list)
+    nav_paths: list[str] = field(default_factory=list)
+    re_body_markers: re.Pattern[str] | None = None
+    weight: int = 4
 
 
-@dataclass
+@dataclass(slots=True)
 class LegalConfig:
-    institutional_tlds: tuple[str, ...]
-    jsonld_benign_types: frozenset[str]
-    authority_domains: frozenset[str]
-    re_news_reporting: re.Pattern | None
-    identity_paths: tuple[str, ...]
-    re_action_path: re.Pattern | None
-    profiles: dict[str, LegalProfileRule] = field(default_factory=dict)
+    institutional_tlds: tuple[str, ...] = ()
+    jsonld_benign_types: set[str] = field(default_factory=set)
+    re_news_reporting: re.Pattern[str] | None = None
+    re_action_path: re.Pattern[str] | None = None
+    identity_paths: list[str] = field(default_factory=list)
+    re_benign_markers: re.Pattern[str] | None = None
+    profiles: dict[str, LegalProfile] = field(default_factory=dict)
 
 
-@dataclass
+@dataclass(slots=True)
+class QuerySpec:
+    category: str
+    templates: list[str] = field(default_factory=list)
+    fillers: list[str] = field(default_factory=list)
+    plain: list[str] = field(default_factory=list)
+    brands: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class CategoryRule:
     name: str
-    label: str
-    enabled: bool
-    min_pillars: int
-    min_illegal_score: int
-    veto_legal_threshold: int
-    queries_cfg: dict
-    re_domain_hints: re.Pattern | None
-    high_risk_tlds: tuple[str, ...]
-    re_mirror_patterns: re.Pattern | None
-    re_active_intent: re.Pattern | None
-    re_passive_context: re.Pattern | None
-    re_url_paths: re.Pattern | None
-    re_dom_signatures: re.Pattern | None
-    re_ad_markers: re.Pattern | None
-    outbound_ratio_threshold: float
-    re_suspect_outbound: re.Pattern | None
+    label: str = ""
+    enabled: bool = True
+    min_hits: int = 3
+    min_pillars: int = 2
+    min_illegal_score: int = 7
+    curate_score: int = 9
+    veto_legal_threshold: int = 6
+    outbound_ratio_threshold: float = 0.45
+    accept_language: list[str] = field(default_factory=list)
+    high_risk_tlds: tuple[str, ...] = ()
+    re_domain_hints: re.Pattern[str] | None = None
+    re_mirror_patterns: re.Pattern[str] | None = None
+    re_active_intent: re.Pattern[str] | None = None
+    re_passive_context: re.Pattern[str] | None = None
+    re_url_paths: re.Pattern[str] | None = None
+    re_dom_signatures: re.Pattern[str] | None = None
+    re_suspect_outbound: re.Pattern[str] | None = None
+    re_ad_markers: re.Pattern[str] | None = None
+    queries_cfg: dict[str, Any] = field(default_factory=dict)
+    raw: dict[str, Any] = field(default_factory=dict)
 
 
-@dataclass
+@dataclass(slots=True)
 class IndexerConfig:
-    run: dict
-    engines: dict
-    multi_tlds: frozenset[str]
-    allowlist: frozenset[str]
-    shorteners: frozenset[str]
-    parked_hints: tuple[str, ...]
-    mirror_templates: tuple[str, ...]
-    legal: LegalConfig
-    categories: dict[str, CategoryRule]
-    re_any_illegal_domain: re.Pattern | None
+    run: dict[str, Any] = field(default_factory=dict)
+    allowlist: set[str] = field(default_factory=set)
+    multi_tlds: frozenset[str] = DEFAULT_MULTI_TLDS
+    legal: LegalConfig = field(default_factory=LegalConfig)
+    categories: dict[str, CategoryRule] = field(default_factory=dict)
+    queries: dict[str, QuerySpec] = field(default_factory=dict)
+    mirror_templates: list[str] = field(default_factory=list)
+    parked_hints: list[str] = field(default_factory=list)
+    brands_cfg: dict[str, Any] = field(default_factory=dict)
+    targets: dict[str, str] = field(default_factory=dict)
+    engines: dict[str, Any] = field(default_factory=dict)
+    ua_profiles: dict[str, Any] = field(default_factory=dict)
+    crawler_user_agents: list[str] = field(default_factory=list)
+    engine_user_agents: dict[str, list[str]] = field(default_factory=dict)
+    autosuggest_user_agents: list[str] = field(default_factory=list)
+    re_any_illegal_domain: re.Pattern[str] | None = None
 
 
-def _load_toml(path: Path) -> dict:
-    if not path.exists():
-        raise ConfigError(f"File konfigurasi wajib tidak ditemukan: {path}")
+def _smart_merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    """Gabungkan dict TOML secara rekursif; list digabung unik agar tidak saling hapus."""
+    for k, v in extra.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            _smart_merge(base[k], v)
+        elif isinstance(v, list) and isinstance(base.get(k), list):
+            merged = list(base[k])
+            for item in v:
+                if item not in merged:
+                    merged.append(item)
+            base[k] = merged
+        else:
+            base[k] = v
+    return base
+
+
+def _load_toml_file(path: Path) -> dict[str, Any]:
     try:
-        if _toml_mod is not None:
-            with path.open("rb") as f:
-                return _toml_mod.load(f)
-        return _parse_toml_fallback(path.read_text(encoding="utf-8"))
-    except ConfigError:
-        raise
-    except Exception as e:
-        raise ConfigError(f"Format TOML rusak di {path}: {e}") from e
+        with path.open("rb") as f:
+            return tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"Format TOML rusak di {path.name}: {e}") from e
+    except OSError as e:
+        raise ConfigError(f"Gagal membaca berkas {path}: {e}") from e
 
 
-def _load_external_engines_config(cdir: Path) -> dict:
-    """Muat konfigurasi mesin pencari dari repo privat EazyVault (jika tersedia)."""
-    candidates: list[Path] = []
-    env_file = os.environ.get("EAZYVAULT_ENGINES_TOML", "").strip()
-    if env_file:
-        candidates.append(Path(env_file).expanduser())
-    env_dir = os.environ.get("EAZYVAULT_DIR", "").strip()
-    if env_dir:
-        candidates.append(Path(env_dir).expanduser() / "config" / "engines.toml")
+def load_indexer_config(config_path: str | Path | None = None) -> IndexerConfig:
+    """Muat seluruh berkas .toml di direktori konfigurasi ke objek IndexerConfig."""
+    p = _resolve_config_path(config_path)
+    raw: dict[str, Any] = {}
+    ua_raw: dict[str, Any] = {}
+    cat_metas: dict[str, dict[str, Any]] = {}
 
-    candidates.extend(
-        [
-            ROOT.parent / "EazyVault" / "config" / "engines.toml",
-            ROOT / "EazyVault" / "config" / "engines.toml",
-            cdir / "engines.toml",
-        ]
-    )
+    if p.is_file():
+        files = [p]
+    elif p.is_dir():
+        files = sorted(p.rglob("*.toml"), key=lambda x: x.name.lower())
+    else:
+        raise ConfigError(f"Direktori atau berkas konfigurasi tidak ditemukan: {p}")
 
-    for path in candidates:
-        if path.is_file():
-            raw = _load_toml(path)
-            eng_sec = raw.get("engines")
-            if isinstance(eng_sec, dict):
-                return dict(eng_sec)
-            return dict(raw)
-    return {}
-
-
-def load_indexer_config(config_dir: Path | None = None) -> IndexerConfig:
-    cdir = config_dir or (ROOT / "config")
-    main_raw = _load_toml(cdir / "indexer.toml")
-    legal_raw = _load_toml(cdir / "legal_profiles.toml")
-
-    run_cfg = dict(main_raw.get("run") or {})
-    eng_cfg = dict(main_raw.get("engines") or {})
-    ext_eng_cfg = _load_external_engines_config(cdir)
-    if ext_eng_cfg:
-        eng_cfg.update(ext_eng_cfg)
-    dom_cfg = dict(main_raw.get("domain_rules") or {})
-
-    multi_tlds = frozenset(
-        x.strip().lower().lstrip(".")
-        for x in dom_cfg.get("multi_tlds", [])
-        if x.strip()
-    )
-    allowlist = frozenset(
-        x.strip().lower().removeprefix("www.")
-        for x in dom_cfg.get("allowlist_domains", [])
-        if x.strip()
-    )
-    shorteners = frozenset(
-        x.strip().lower().removeprefix("www.")
-        for x in dom_cfg.get("shorteners", [])
-        if x.strip()
-    )
-    parked_hints = tuple(
-        x.strip().lower() for x in dom_cfg.get("parked_hints", []) if x.strip()
-    )
-    mirror_templates = tuple(
-        x.strip() for x in dom_cfg.get("mirror_templates", []) if x.strip()
-    )
-
-    gen_legal = legal_raw.get("general") or {}
-    inst_tlds = tuple(
-        x.strip().lower() for x in gen_legal.get("institutional_tlds", []) if x.strip()
-    )
-    jsonld_types = frozenset(
-        x.strip() for x in gen_legal.get("jsonld_benign_types", []) if x.strip()
-    )
-    auth_doms = frozenset(
-        x.strip().lower() for x in gen_legal.get("authority_domains", []) if x.strip()
-    )
-    re_news = _compile_literals(
-        gen_legal.get("news_reporting_markers", []), word_boundary=False
-    )
-
-    probes = legal_raw.get("adaptive_probes") or {}
-    id_paths = tuple(
-        x.strip().lower() for x in probes.get("identity_paths", []) if x.strip()
-    )
-    action_rx_raw = str(probes.get("action_path_regex", "")).strip()
-    re_action_path = (
-        _compile_regexes([action_rx_raw], "legal_profiles.adaptive_probes")
-        if action_rx_raw
-        else None
-    )
-
-    profiles: dict[str, LegalProfileRule] = {}
-    for pname, pdata in (legal_raw.get("profiles") or {}).items():
-        if not isinstance(pdata, dict):
+    for toml_file in files:
+        if toml_file.name in _STANDALONE_TOMLS:
             continue
-        profiles[pname] = LegalProfileRule(
-            name=pname,
-            label=str(pdata.get("label", pname)),
-            weight=int(pdata.get("weight", 3)),
-            official_domains=frozenset(
-                x.strip().lower().removeprefix("www.")
-                for x in pdata.get("official_domains", [])
-                if x.strip()
-            ),
-            nav_paths=tuple(
-                x.strip().lower() for x in pdata.get("nav_paths", []) if x.strip()
-            ),
-            re_body_markers=_compile_literals(
-                pdata.get("body_markers", []), word_boundary=False
-            ),
-        )
+        fdata = _load_toml_file(toml_file)
 
-    legal_cfg = LegalConfig(
-        institutional_tlds=inst_tlds,
-        jsonld_benign_types=jsonld_types,
-        authority_domains=auth_doms,
-        re_news_reporting=re_news,
-        identity_paths=id_paths,
-        re_action_path=re_action_path,
-        profiles=profiles,
+        if toml_file.name == "ua_profiles.toml":
+            ua_raw = fdata
+            continue
+
+        # Simpan blok [meta] per file kategori sebelum di-merge agar tidak saling menimpa
+        file_meta = fdata.get("meta")
+        file_cats = fdata.get("categories")
+        if isinstance(file_meta, dict) and isinstance(file_cats, dict):
+            for cname in file_cats:
+                cat_metas[cname] = dict(file_meta)
+
+        _smart_merge(raw, fdata)
+
+    cfg = IndexerConfig()
+    cfg.run = dict(raw.get("run", {}))
+    cfg.run.setdefault("adaptive_probe", True)
+    cfg.ua_profiles = ua_raw
+
+    # Default pola global dari [defaults] di indexer.toml
+    defaults_raw = raw.get("defaults", {})
+    default_high_risk_tlds = tuple(
+        _dedup_str_list(defaults_raw.get("high_risk_tlds", []))
+    )
+    default_mirror_re = _compile_union(
+        _dedup_str_list(defaults_raw.get("mirror_patterns", []))
+    )
+    default_ad_re = _compile_union(
+        _dedup_str_list(defaults_raw.get("ad_markers", []))
     )
 
-    cat_dir = cdir / "categories"
-    if not cat_dir.exists():
-        raise ConfigError(f"Direktori kategori tidak ditemukan: {cat_dir}")
+    # Allowlist: gabungkan [protect].domains + [official] dari brands.toml
+    protect = raw.get("protect", {})
+    allowlist: set[str] = {
+        d.strip().lower() for d in protect.get("domains", []) if str(d).strip()
+    }
 
-    categories: dict[str, CategoryRule] = {}
+    official_brands = raw.get("official", {})
+    if isinstance(official_brands, dict):
+        for bname, bdomains in official_brands.items():
+            if not isinstance(bdomains, list):
+                continue
+            clean_doms = [d.strip().lower() for d in bdomains if str(d).strip()]
+            allowlist.update(clean_doms)
+            if clean_doms:
+                cfg.legal.profiles[f"brand_{bname}"] = LegalProfile(
+                    name=f"brand_{bname}",
+                    official_domains=clean_doms,
+                    weight=6,
+                )
+
+    cfg.allowlist = allowlist
+    cfg.parked_hints = [
+        h.lower() for h in _dedup_str_list(raw.get("parked_hints", []))
+    ]
+    cfg.brands_cfg = {
+        "tlds": _dedup_str_list(raw.get("tlds", [])),
+        "dict_tlds": _dedup_str_list(raw.get("dict_tlds", [])),
+        "keywords": _dedup_str_list(raw.get("keywords", [])),
+        "official": official_brands if isinstance(official_brands, dict) else {},
+    }
+
+    # Bukti Legal dari [legal] (indexer.toml) & [legal_overlay] (auto_learned.toml)
+    legal_raw = raw.get("legal", {})
+    if isinstance(legal_raw, dict):
+        cfg.legal.institutional_tlds = tuple(
+            _dedup_str_list(legal_raw.get("institutional_tlds", []))
+        )
+        cfg.legal.jsonld_benign_types = set(
+            _dedup_str_list(legal_raw.get("jsonld_benign", []))
+        )
+        cfg.legal.re_news_reporting = _compile_union(
+            _dedup_str_list(legal_raw.get("news_reporting", []))
+        )
+        cfg.legal.re_action_path = _compile_union(
+            _dedup_str_list(legal_raw.get("action_paths", []))
+        )
+        cfg.legal.identity_paths = _dedup_str_list(
+            legal_raw.get("identity_paths", [])
+        )
+        for pname, pdata in legal_raw.get("profiles", {}).items():
+            if not isinstance(pdata, dict):
+                continue
+            cfg.legal.profiles[pname] = LegalProfile(
+                name=pname,
+                official_domains=[
+                    d.strip().lower()
+                    for d in pdata.get("official_domains", [])
+                    if str(d).strip()
+                ],
+                nav_paths=[
+                    np.strip().lower()
+                    for np in pdata.get("nav_paths", [])
+                    if str(np).strip()
+                ],
+                re_body_markers=_compile_union(
+                    _dedup_str_list(pdata.get("body_markers", []))
+                ),
+                weight=int(pdata.get("weight", 4)),
+            )
+
+    overlay_raw = raw.get("legal_overlay", {})
+    if isinstance(overlay_raw, dict):
+        benign_words = _escape_keywords(
+            _dedup_str_list(overlay_raw.get("benign_markers", []))
+        )
+        cfg.legal.re_benign_markers = _compile_union(benign_words, word_boundary=True)
+
+    # Targets & Engines
+    cfg.targets = dict(raw.get("targets", {}))
+    eng_block = dict(raw.get("engines") or raw.get("ENGINE") or {})
+    if ua_raw:
+        eng_block["_ua_profiles"] = ua_raw
+    cfg.engines = eng_block
+
+    # Pool User-Agent dari ua_profiles.toml
+    ua_sec = ua_raw.get("user_agents", {}) if isinstance(ua_raw, dict) else {}
+    desktop_uas = _dedup_str_list(ua_sec.get("desktop", []))
+    mobile_uas = _dedup_str_list(ua_sec.get("mobile", []))
+    legacy_pool = _dedup_str_list(
+        raw.get("HTTP", {}).get("UserAgents", {}).get("pool", [])
+    )
+
+    cfg.crawler_user_agents = desktop_uas + mobile_uas or legacy_pool
+    cfg.engine_user_agents = {
+        "desktop": desktop_uas,
+        "mobile": mobile_uas,
+    }
+    cfg.autosuggest_user_agents = list(desktop_uas)
+
+    # Queries per kategori + mirror templates
+    raw_queries = raw.get("queries", {})
+    if isinstance(raw_queries, dict):
+        mirror_blk = raw_queries.get("mirror", {})
+        if isinstance(mirror_blk, dict):
+            cfg.mirror_templates = _dedup_str_list(mirror_blk.get("templates", []))
+
+        for qname, qdata in raw_queries.items():
+            if qname == "mirror" or not isinstance(qdata, dict):
+                continue
+            cfg.queries[qname] = QuerySpec(
+                category=qname,
+                templates=_dedup_str_list(qdata.get("templates", [])),
+                fillers=_dedup_str_list(qdata.get("fillers", [])),
+                plain=_dedup_str_list(qdata.get("plain", [])),
+                brands=_dedup_str_list(qdata.get("brands", [])),
+            )
+
+    # Categories: satukan data kategori, [meta], auto_learned.toml, dan queries_cfg
     all_domain_hints: list[str] = []
-
-    for toml_path in sorted(cat_dir.glob("*.toml")):
-        cdata = _load_toml(toml_path)
-        cname = toml_path.stem.strip().lower()
-        meta = cdata.get("meta") or {}
-        if not bool(meta.get("enabled", True)):
+    for cname, cdata in raw.get("categories", {}).items():
+        if not isinstance(cdata, dict):
             continue
 
-        p_dom = cdata.get("pillar_domain") or {}
-        p_sem = cdata.get("pillar_semantics") or {}
-        p_ana = cdata.get("pillar_anatomy") or {}
-        p_eco = cdata.get("pillar_ecosystem") or {}
+        meta = cat_metas.get(cname, {})
+        enabled = bool(cdata.get("enabled", meta.get("enabled", True)))
 
-        hints = [x.strip().lower() for x in p_dom.get("domain_hints", []) if x.strip()]
-        all_domain_hints.extend(hints)
+        # Gabungkan domain_hints (auto_learned.toml) + domain_hint (file kategori)
+        hints_raw = _dedup_str_list(
+            list(cdata.get("domain_hints", [])) + list(cdata.get("domain_hint", []))
+        )
+        hints = _escape_keywords(hints_raw)
 
-        categories[cname] = CategoryRule(
-            name=cname,
-            label=str(meta.get("label", cname)),
-            enabled=True,
-            min_pillars=int(meta.get("min_pillars", 3)),
-            min_illegal_score=int(meta.get("min_illegal_score", 8)),
-            veto_legal_threshold=int(meta.get("veto_legal_threshold", 5)),
-            queries_cfg=dict(cdata.get("queries") or {}),
-            re_domain_hints=_compile_literals(hints, word_boundary=False),
-            high_risk_tlds=tuple(
-                x.strip().lower() for x in p_dom.get("high_risk_tlds", []) if x.strip()
-            ),
-            re_mirror_patterns=_compile_regexes(
-                p_dom.get("mirror_patterns", []), f"{cname}.mirror_patterns"
-            ),
-            re_active_intent=_compile_literals(
-                p_sem.get("active_intent", []), word_boundary=False
-            ),
-            re_passive_context=_compile_literals(
-                p_sem.get("passive_context", []), word_boundary=False
-            ),
-            re_url_paths=_compile_regexes(
-                p_ana.get("url_path_patterns", []), f"{cname}.url_path_patterns"
-            ),
-            re_dom_signatures=_compile_literals(
-                p_ana.get("dom_signatures", []), word_boundary=False
-            ),
-            re_ad_markers=_compile_literals(
-                p_ana.get("ad_network_markers", []), word_boundary=False
-            ),
-            outbound_ratio_threshold=float(p_eco.get("outbound_ratio_threshold", 0.25)),
-            re_suspect_outbound=_compile_literals(
-                p_eco.get("suspect_outbound_hints", []), word_boundary=False
-            ),
+        strong = _dedup_str_list(cdata.get("strong", []))
+        weak = _dedup_str_list(cdata.get("weak", []))
+        negative = _dedup_str_list(cdata.get("negative", []))
+
+        # Gabungkan active_intent (auto_learned.toml) + strong (file kategori)
+        learned_intent = _escape_keywords(
+            _dedup_str_list(cdata.get("active_intent", []))
+        )
+        active_intent = _dedup_str_list(learned_intent + strong)
+
+        passive_context = _dedup_str_list(
+            list(cdata.get("passive_context", [])) + negative
+        )
+        url_paths = _dedup_str_list(
+            list(cdata.get("url_paths", [])) + hints + strong[:10]
+        )
+        dom_signatures = _dedup_str_list(
+            list(cdata.get("dom_signatures", [])) + strong + weak
+        )
+        suspect_outbound = _dedup_str_list(
+            list(cdata.get("suspect_outbound", [])) + hints + strong[:8]
+        )
+        ad_markers = _dedup_str_list(cdata.get("ad_markers", []))
+        mirror_patterns = _dedup_str_list(cdata.get("mirror_patterns", []))
+
+        accept_lang_raw = (
+            cdata.get("Accept-Language")
+            or cdata.get("accept_language")
+            or meta.get("Accept-Language")
+            or []
+        )
+        accept_language = _dedup_str_list(
+            [accept_lang_raw] if isinstance(accept_lang_raw, str) else accept_lang_raw
         )
 
-    if not categories:
-        raise ConfigError("Tidak ada kategori aktif di config/categories/*.toml")
+        if enabled:
+            all_domain_hints.extend(hints)
 
-    re_any_dom = _compile_literals(all_domain_hints, word_boundary=False)
-    return IndexerConfig(
-        run=run_cfg,
-        engines=eng_cfg,
-        multi_tlds=multi_tlds,
-        allowlist=allowlist,
-        shorteners=shorteners,
-        parked_hints=parked_hints,
-        mirror_templates=mirror_templates,
-        legal=legal_cfg,
-        categories=categories,
-        re_any_illegal_domain=re_any_dom,
-    )
+        min_hits = max(3, int(cdata.get("min_hits", meta.get("min_hits", 3))))
+        default_pillars = 2 if min_hits <= 3 else 3
+        min_pillars = int(
+            cdata.get("min_pillars", meta.get("min_pillars", default_pillars))
+        )
+        min_illegal_score = int(
+            cdata.get(
+                "min_illegal_score",
+                cdata.get("min_score", meta.get("min_illegal_score", 7)),
+            )
+        )
+        veto_legal_threshold = int(
+            cdata.get(
+                "veto_legal_threshold", meta.get("veto_legal_threshold", 6)
+            )
+        )
+
+        qspec = cfg.queries.get(cname)
+        queries_dict: dict[str, Any] = (
+            {
+                "templates": list(qspec.templates),
+                "fillers": list(qspec.fillers),
+                "plain": list(qspec.plain),
+                "brands": list(qspec.brands),
+            }
+            if qspec
+            else {}
+        )
+
+        raw_cat_copy = dict(cdata)
+        raw_cat_copy["meta"] = meta
+        raw_cat_copy["queries"] = queries_dict
+
+        cat_high_risk_tlds = (
+            tuple(_dedup_str_list(cdata["high_risk_tlds"]))
+            if "high_risk_tlds" in cdata
+            else default_high_risk_tlds
+        )
+
+        rule = CategoryRule(
+            name=cname,
+            label=str(cdata.get("label") or meta.get("label") or cname),
+            enabled=enabled,
+            min_hits=min_hits,
+            min_pillars=min_pillars,
+            min_illegal_score=min_illegal_score,
+            curate_score=int(cdata.get("curate_score", 9)),
+            veto_legal_threshold=veto_legal_threshold,
+            outbound_ratio_threshold=float(
+                cdata.get("outbound_ratio_threshold", 0.45)
+            ),
+            accept_language=accept_language,
+            high_risk_tlds=cat_high_risk_tlds,
+            re_domain_hints=_compile_union(hints),
+            re_mirror_patterns=_compile_union(mirror_patterns)
+            if mirror_patterns
+            else default_mirror_re,
+            re_active_intent=_compile_union(active_intent),
+            re_passive_context=_compile_union(passive_context),
+            re_url_paths=_compile_union(url_paths),
+            re_dom_signatures=_compile_union(dom_signatures),
+            re_suspect_outbound=_compile_union(suspect_outbound),
+            re_ad_markers=_compile_union(ad_markers)
+            if ad_markers
+            else default_ad_re,
+            queries_cfg=queries_dict,
+            raw=raw_cat_copy,
+        )
+        cfg.categories[cname] = rule
+
+    if all_domain_hints:
+        cfg.re_any_illegal_domain = _compile_union(sorted(set(all_domain_hints)))
+
+    return cfg
+
+
+# Alias kompatibilitas mundur
+load_config = load_indexer_config
