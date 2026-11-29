@@ -42,7 +42,8 @@ jobs:
         env:
           VAULT_TOKEN: ${{ secrets.BINGO }}
         run: |
-          if [ -n "$BINGO" ]; then
+          # Gunakan $VAULT_TOKEN sesuai nama di env
+          if [ -n "$VAULT_TOKEN" ]; then
             echo "available=true" >> "$GITHUB_OUTPUT"
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
@@ -93,7 +94,7 @@ jobs:
               [ -e "$f" ] || continue
               base="$(basename "$f")"
               case "$base" in
-                film.toml|porn.toml|comic.toml|anime.toml|judol.toml|scam.toml|warez.toml|sport.toml|pinjol.toml|phishing.toml|forum.toml)
+                film.toml|porn.toml|comic.toml|anime.toml|judol.toml|scam.toml|warez.toml|sports.toml|pinjol.toml|phishing.toml|forum.toml)
                   cp -f "$f" "config/categories/$base"
                   ;;
                 *)
