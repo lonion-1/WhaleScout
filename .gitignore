@@ -2,15 +2,14 @@ __pycache__/
 *.py[cod]
 *$py.class
 .cache/
-/*.toml
-/config/*.toml
 !pyproject.toml
-*.toml
 _vault/
 benign_pool.txt
-Candidates/*.jsonl
+!/Candidates/*.jsonl
  
 # Allow new runtime configuration files to be versioned.
+!/*.toml
+!/.*jsonl
 !/config/
 !/config/*.toml
 !/config/categories/
