@@ -11,7 +11,20 @@ from typing import Any
 
 from .text_utils import DEFAULT_MULTI_TLDS
 
-ROOT = Path(__file__).resolve().parents[2]
+
+def _detect_project_root() -> Path:
+    """Deteksi root proyek secara dinamis tanpa bergantung pada kedalaman folder."""
+    cwd = Path.cwd().resolve()
+    if (cwd / "config").exists() or (cwd / "scripts").exists():
+        return cwd
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if (parent / "config").exists() or (parent / "scripts").exists():
+            return parent
+    return cwd
+
+
+ROOT = _detect_project_root()
 
 _FALLBACK_CONFIG_DIRS: tuple[Path, ...] = (
     Path("config"),
