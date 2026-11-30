@@ -170,23 +170,7 @@ jobs:
             --default-out-dir .cache/webindex \
             --manifest .tmp_remote_cache_manifest.txt
 
-      - name: Autocomplete Queries Suggest
-        env:
-          DRY_RUN: ${{ inputs.dry_run }}
-          CATS: ${{ inputs.cats }}
-        run: |
-          ARGS=(--config-dir config --max-req 180)
-
-          if [ -n "$CATS" ]; then
-            ARGS+=(--cats "$CATS")
-          fi
-          if [ "$DRY_RUN" = "true" ]; then
-            ARGS+=(--dry-run)
-          fi
-
-          echo "[START] Menjalankan indexer.harvest.auto_seed..."
-          python3 -u -m indexer.harvest.auto_seed "${ARGS[@]}"
-
+      #
       - name: Jalankan Front-Gate Web Indexer
         env:
           MINS: ${{ inputs.minutes }}
