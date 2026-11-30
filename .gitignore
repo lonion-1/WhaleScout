@@ -2,15 +2,14 @@ __pycache__/
 *.py[cod]
 *$py.class
 .cache/
-!pyproject.toml
 _vault/
 benign_pool.txt
-!/Candidates/*.jsonl
- 
-# Allow new runtime configuration files to be versioned.
+
+# Jika di atas ada aturan yang memblokir .toml / .jsonl, buka dengan ini:
+!pyproject.toml
 !/*.toml
-!/.*jsonl
+!/*.jsonl
+!/Candidates/
+!/Candidates/*.jsonl
 !/config/
-!/config/*.toml
-!/config/categories/
-!/config/categories/*.toml
+!/config/**/*.toml
