@@ -63,6 +63,22 @@ jobs:
           token: ${{ secrets.BINGO }}
           path: _vault
 
+      - name: Peek sementara kandidat upstream dari Vault
+        if: steps.vault_check.outputs.vault_available == 'true'
+        env:
+          VAULT_TOKEN: ${{ secrets.SECRET_VAULT }}
+        run: |
+          rm -rf .tmp_vault_peek
+          git clone --depth 1 "https://x-access-token:${VAULT_TOKEN}@github.com/lonion-1/Vault.git" _vault_peek
+          mkdir -p .tmp_vault_peek/Candidates
+          if [ -d "_vault_peek/Candidates" ]; then
+            cp -rf _vault_peek/Candidates/* .tmp_vault_peek/Candidates/ 2>/dev/null || true
+            echo "[INFO] Peek sementara upstream Vault siap."
+          else
+            echo "[INFO] Upstream Vault belum memiliki folder Candidates."
+          fi
+          rm -rf _vault_peek
+
       - name: Pasang Python 3.14
         uses: actions/setup-python@v6
         with:
@@ -125,20 +141,24 @@ jobs:
           echo "[INFO] Isi config/: $(ls -1 config)"
           echo "[INFO] Isi config/categories/: $(ls -1 config/categories)"
 
-      - name: Pulihkan cache indeks
+      - name: Pulihkan cache query
         uses: actions/cache/restore@v4
         with:
           path: .cache/webindex
-          key: webindex-v2-${{ github.run_id }}
-          restore-keys: webindex-v2-
+          key: webindex-queries-v1-${{ github.run_id }}
+          restore-keys: webindex-queries-v1-
 
-      - name: Pastikan direktori cache valid
+      - name: Pastikan direktori cache query valid
         run: |
           if [ -e ".cache/webindex" ] && [ ! -d ".cache/webindex" ]; then
-            echo "[WARN] .cache/webindex berupa file, menghapus..."
             rm -f ".cache/webindex"
           fi
           mkdir -p .cache/webindex
+          rm -f .cache/webindex/frontier.jsonl \
+                .cache/webindex/seen.jsonl \
+                .cache/webindex/trash_seen.jsonl \
+                .cache/webindex/trash_archive.jsonl.gz \
+                .cache/webindex/vetoed_benign.jsonl
 
       - name: Autocomplete Queries Suggest
         env:
@@ -156,7 +176,7 @@ jobs:
 
           echo "[START] Menjalankan indexer.harvest.auto_seed..."
           python3 -u -m indexer.harvest.auto_seed "${ARGS[@]}"
-          
+
       - name: Jalankan Front-Gate Web Indexer
         env:
           MINS: ${{ inputs.minutes }}
@@ -176,12 +196,12 @@ jobs:
           echo "[START] Menjalankan scripts.web_indexer (budget: ${BUDGET_MINS}m)..."
           python3 -u -m scripts.web_indexer "${ARGS[@]}"
 
-      - name: Simpan cache indeks
+      - name: Simpan cache query
         if: always() && !inputs.dry_run
         uses: actions/cache/save@v4
         with:
           path: .cache/webindex
-          key: webindex-v2-${{ github.run_id }}
+          key: webindex-queries-v1-${{ github.run_id }}
 
       - name: Simpan kandidat ke Vault (Private)
         if: ${{ !inputs.dry_run && steps.vault_check.outputs.vault_available == 'true' }}
@@ -196,11 +216,24 @@ jobs:
           git clone "https://x-access-token:${VAULT_TOKEN}@github.com/lonion-1/Vault.git" _vault_out
 
           mkdir -p _vault_out/Candidates
-          cp -rf Candidates/* _vault_out/Candidates/
+          cp -rf Candidates/* _vault_out/Candidates/ 2>/dev/null || true
 
           cd _vault_out
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+            git checkout -B main
+            git add Candidates
+            if git diff --staged --quiet; then
+              echo "Tidak ada kandidat baru untuk Vault."
+              exit 0
+            fi
+            git commit -m "chore(indexer): inisialisasi kandidat Front-Gate [skip ci]"
+            git push -u origin main
+            echo "[SUCCESS] Berhasil push inisialisasi ke Vault."
+            exit 0
+          fi
 
           BRANCH=$(git rev-parse --abbrev-ref HEAD)
 
@@ -223,3 +256,8 @@ jobs:
             sleep 5
           done
           exit 1
+
+      - name: Bersihkan file sementara & hasil lokal
+        if: always()
+        run: |
+          rm -rf .tmp_vault_peek Candidates _vault_out
