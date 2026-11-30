@@ -14,11 +14,6 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PIPELINE_DIR = ROOT / "pipeline"
-CURATED_DIR = ROOT / "Curated"
-ALLOWLIST_FILE = ROOT / "Allowlist.txt"
-BENIGN_POOL_FILE = ROOT / "_vault" / "benign_pool.txt"
-HINTS_OUT_FILE = PIPELINE_DIR / "learned_domain_hints.jsonl"
 
 STOPWORDS = frozenset(
     {
