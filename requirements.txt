@@ -2,5 +2,6 @@ httpx
 curl_cffi
 selectolax
 beautifulsoup4
-curl_cffi>=0.10
 httpx[http2]
+curl_cffi[extra]>=0.17.0
+httpx[http2,brotli,zstd]>=0.28.1
