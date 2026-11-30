@@ -38,15 +38,20 @@ def muat_konfigurasi_cache(config_dir: Path) -> list[dict[str, object]]:
             with file_toml.open("rb") as f:
                 data = tomllib.load(f)
         except tomllib.TOMLDecodeError as err:
-            print(f"[ERROR] Gagal membaca format TOML pada {file_toml}: {err}", file=sys.stderr)
+            print(
+                f"[ERROR] Gagal membaca format TOML pada {file_toml}: {err}",
+                file=sys.stderr,
+            )
             sys.exit(1)
 
         blok = data.get("CACHE") or data.get("cache")
         if isinstance(blok, dict):
-            daftar_blok.append({
-                "sumber_toml": str(file_toml),
-                "isi": blok,
-            })
+            daftar_blok.append(
+                {
+                    "sumber_toml": str(file_toml),
+                    "isi": blok,
+                }
+            )
 
     return daftar_blok
 
@@ -68,11 +73,7 @@ def ekstrak_target_unduhan(
     Mengekstrak direktori tujuan dan pasangan (nama_file, url) dari blok [CACHE]
     tanpa hardcode nama key maupun URL.
     """
-    raw_out_dir = (
-        blok.get("out_dir")
-        or blok.get("target_dir")
-        or blok.get("dir")
-    )
+    raw_out_dir = blok.get("out_dir") or blok.get("target_dir") or blok.get("dir")
     target_dir = Path(str(raw_out_dir)) if raw_out_dir else default_out_dir
 
     daftar_url: list[tuple[str, str]] = []
@@ -92,7 +93,9 @@ def ekstrak_target_unduhan(
 
         # Pola 2: Key adalah nama file lokal tujuan, value adalah Raw URL
         # (misal: "seen.jsonl" = "https://raw.githubusercontent.com/...")
-        elif isinstance(nilai, str) and nilai.strip().startswith(("http://", "https://")):
+        elif isinstance(nilai, str) and nilai.strip().startswith(
+            ("http://", "https://")
+        ):
             url_str = nilai.strip()
             nama_file = kunci.strip() or tentukan_nama_file(url_str)
             daftar_url.append((nama_file, url_str))
@@ -113,7 +116,11 @@ def unduh_file_raw(
     }
 
     parsed = urllib.parse.urlparse(url)
-    if token and parsed.hostname in {"raw.githubusercontent.com", "github.com", "api.github.com"}:
+    if token and parsed.hostname in {
+        "raw.githubusercontent.com",
+        "github.com",
+        "api.github.com",
+    }:
         headers["Authorization"] = f"token {token}"
 
     req = urllib.request.Request(url, headers=headers, method="GET")
@@ -125,13 +132,22 @@ def unduh_file_raw(
                 raise RuntimeError(f"HTTP status tidak valid ({status}) untuk {url}")
             konten = resp.read()
     except urllib.error.HTTPError as err:
-        print(f"[ERROR] Gagal mengunduh {url} (HTTP {err.code}: {err.reason})", file=sys.stderr)
+        print(
+            f"[ERROR] Gagal mengunduh {url} (HTTP {err.code}: {err.reason})",
+            file=sys.stderr,
+        )
         sys.exit(1)
     except urllib.error.URLError as err:
-        print(f"[ERROR] Kesalahan jaringan saat mengakses {url}: {err.reason}", file=sys.stderr)
+        print(
+            f"[ERROR] Kesalahan jaringan saat mengakses {url}: {err.reason}",
+            file=sys.stderr,
+        )
         sys.exit(1)
     except Exception as err:
-        print(f"[ERROR] Kesalahan tak terduga saat mengunduh {url}: {err}", file=sys.stderr)
+        print(
+            f"[ERROR] Kesalahan tak terduga saat mengunduh {url}: {err}",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     tujuan.parent.mkdir(parents=True, exist_ok=True)
@@ -164,7 +180,9 @@ def main() -> None:
 
     daftar_blok = muat_konfigurasi_cache(args.config_dir)
     if not daftar_blok:
-        print("[INFO] Tidak ditemukan blok [CACHE] pada file .toml mana pun. Melewati unduhan cache.")
+        print(
+            "[INFO] Tidak ditemukan blok [CACHE] pada file .toml mana pun. Melewati unduhan cache."
+        )
         return
 
     token = ambil_token_github()
@@ -181,7 +199,10 @@ def main() -> None:
         try:
             target_dir, daftar_url = ekstrak_target_unduhan(blok, args.default_out_dir)
         except ValueError as err:
-            print(f"[ERROR] Konfigurasi [CACHE] tidak valid di {sumber_toml}: {err}", file=sys.stderr)
+            print(
+                f"[ERROR] Konfigurasi [CACHE] tidak valid di {sumber_toml}: {err}",
+                file=sys.stderr,
+            )
             sys.exit(1)
 
         if not daftar_url:
@@ -194,7 +215,9 @@ def main() -> None:
             print(f"[FETCH] Mengunduh {nama_file} ...")
             unduh_file_raw(url=url, tujuan=path_tujuan, token=token, timeout=timeout)
             file_terunduh.append(str(path_tujuan))
-            print(f"[OK] Tersimpan sementara di {path_tujuan} ({path_tujuan.stat().st_size} bytes)")
+            print(
+                f"[OK] Tersimpan sementara di {path_tujuan} ({path_tujuan.stat().st_size} bytes)"
+            )
 
     if file_terunduh:
         args.manifest.parent.mkdir(parents=True, exist_ok=True)
@@ -204,4 +227,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-  
