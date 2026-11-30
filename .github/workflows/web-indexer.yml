@@ -160,7 +160,33 @@ jobs:
                 .cache/webindex/trash_archive.jsonl.gz \
                 .cache/webindex/vetoed_benign.jsonl
 
-      #
+      - name: Unduh cache sementara dari Raw URL (EazyVault)
+        env:
+          VAULT_TOKEN: ${{ secrets.SECRET_VAULT }}
+          BINGO_TOKEN: ${{ secrets.BINGO }}
+        run: |
+          python3 -u scripts/fetch_remote_cache.py \
+            --config-dir config \
+            --default-out-dir .cache/webindex \
+            --manifest .tmp_remote_cache_manifest.txt
+
+      - name: Autocomplete Queries Suggest
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          CATS: ${{ inputs.cats }}
+        run: |
+          ARGS=(--config-dir config --max-req 180)
+
+          if [ -n "$CATS" ]; then
+            ARGS+=(--cats "$CATS")
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+
+          echo "[START] Menjalankan indexer.harvest.auto_seed..."
+          python3 -u -m indexer.harvest.auto_seed "${ARGS[@]}"
+
       - name: Jalankan Front-Gate Web Indexer
         env:
           MINS: ${{ inputs.minutes }}
@@ -179,6 +205,19 @@ jobs:
 
           echo "[START] Menjalankan scripts.web_indexer (budget: ${BUDGET_MINS}m)..."
           python3 -u -m scripts.web_indexer "${ARGS[@]}"
+
+      - name: Buang file cache sementara hasil Raw URL
+        if: always()
+        run: |
+          if [ -f ".tmp_remote_cache_manifest.txt" ]; then
+            while IFS= read -r cached_file; do
+              if [ -n "$cached_file" ] && [ -e "$cached_file" ]; then
+                rm -rf "$cached_file"
+                echo "[CLEANUP] Membuang cache sementara: $cached_file"
+              fi
+            done < ".tmp_remote_cache_manifest.txt"
+            rm -f ".tmp_remote_cache_manifest.txt"
+          fi
 
       - name: Simpan cache query
         if: always() && !inputs.dry_run
@@ -244,4 +283,4 @@ jobs:
       - name: Bersihkan file sementara & hasil lokal
         if: always()
         run: |
-          rm -rf .tmp_vault_peek Candidates _vault_out
+          rm -rf .tmp_vault_peek Candidates _vault_out .tmp_remote_cache_manifest.txt
