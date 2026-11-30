@@ -8,6 +8,7 @@ __pycache__/
 *.toml
 _vault/
 benign_pool.txt
+Candidates/*.jsonl
  
 # Allow new runtime configuration files to be versioned.
 !/config/
