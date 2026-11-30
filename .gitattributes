@@ -1,8 +1,0 @@
-# Terapkan di root maupun subfolder mana pun menggunakan **/
-**/EazyBlock.txt merge=union
-**/Allowlist.txt merge=union
-**/Graduated.txt merge=union
-**/Curated/*.txt merge=union
-**/Pool/*.jsonl merge=union
-**/Suspicious/*.jsonl merge=union
-**/Candidates/*.jsonl merge=union
