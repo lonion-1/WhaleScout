@@ -28,7 +28,21 @@ jobs:
       - name: Install Ruff
         run: pip install --quiet ruff
 
-      - name: 1. Rapikan TOML/JSON/MD (aman) & deteksi spasi
+      # Go & Rust hanya di-setup kalau repo memang punya file-nya (hemat waktu)
+      - name: Setup Go
+        if: hashFiles('**/*.go') != ''
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Setup Rust (rustfmt)
+        if: hashFiles('**/*.rs') != ''
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: 1. Rapikan TOML/JSON/JSONL/MD/TXT (aman) & deteksi spasi
         id: tidy
         run: |
           python3 - <<'PY'
@@ -41,7 +55,10 @@ jobs:
           from collections import Counter
           from pathlib import Path
 
-          SKIP = {".git", ".github", "__pycache__", ".venv", "venv", "node_modules"}
+          SKIP = {
+              ".git", ".github", "__pycache__", ".venv", "venv", "node_modules",
+              "target", "vendor", "testdata",
+          }
           fixed = 0
 
 
@@ -65,6 +82,12 @@ jobs:
           def eol(t):
               # CRLF/CR -> LF, tepat satu newline di akhir file
               return t.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n") + "\n"
+
+
+          def strip_trailing(t):
+              # buang spasi/tab di akhir tiap baris (setelah normalisasi newline)
+              lines = t.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+              return eol("\n".join(x.rstrip(" \t") for x in lines))
 
 
           def parses_toml(t):
@@ -231,12 +254,42 @@ jobs:
                   p.write_text(new, encoding="utf-8")
                   fixed += 1
 
+          # ---------- JSONL / NDJSON (tiap baris harus JSON valid; isi tidak di-dump ulang) ----------
+          for p in walk(".jsonl", ".ndjson"):
+              old = read(p)
+              if old is None or not old.strip():
+                  continue
+              lines = old.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+              try:
+                  data = [json.loads(x) for x in lines if x.strip()]
+              except ValueError as e:
+                  warn(f"{p}: JSONL tidak valid ({e}), dilewati")
+                  continue
+              new = strip_trailing(old)
+              try:
+                  same = [json.loads(x) for x in new.split("\n") if x.strip()] == data
+              except ValueError:
+                  same = False
+              if same and new != old:
+                  p.write_text(new, encoding="utf-8")
+                  fixed += 1
+
           # ---------- Markdown (dua spasi di akhir baris = line break, jangan dihapus) ----------
           for p in walk(".md"):
               old = read(p)
               if old is None or not old.strip():
                   continue
               new = eol(old)
+              if new != old:
+                  p.write_text(new, encoding="utf-8")
+                  fixed += 1
+
+          # ---------- TXT (LF, tanpa spasi akhir baris, satu newline di akhir) ----------
+          for p in walk(".txt"):
+              old = read(p)
+              if old is None or not old.strip():
+                  continue
+              new = strip_trailing(old)
               if new != old:
                   p.write_text(new, encoding="utf-8")
                   fixed += 1
@@ -274,6 +327,33 @@ jobs:
           if [ -n "$INDENT" ]; then ARGS=(--config "indent-width=$INDENT"); fi
           ruff check --fix --select W --exit-zero "${ARGS[@]}" .
           ruff format "${ARGS[@]}" .
+
+      - name: 2b. Go (gofmt)
+        if: hashFiles('**/*.go') != ''
+        run: |
+          # gofmt hanya mengubah tampilan, tidak mengubah makna kode
+          git ls-files '*.go' | { grep -v '^vendor/' || true; } | while IFS= read -r f; do
+            if ! gofmt -w "$f" 2>/dev/null; then
+              echo "::warning::$f: gofmt gagal (syntax error?), dilewati"
+            fi
+          done
+
+      - name: 2c. Rust (rustfmt)
+        if: hashFiles('**/*.rs') != ''
+        run: |
+          # Utamakan cargo fmt (otomatis baca edition & rustfmt.toml); fallback ke rustfmt per file
+          mapfile -t MANIFESTS < <(git ls-files 'Cargo.toml' '*/Cargo.toml')
+          if [ "${#MANIFESTS[@]}" -gt 0 ]; then
+            for m in "${MANIFESTS[@]}"; do
+              cargo fmt --manifest-path "$m" --all \
+                || echo "::warning::$m: cargo fmt gagal, dilewati"
+            done
+          else
+            git ls-files '*.rs' | while IFS= read -r f; do
+              rustfmt --edition 2021 "$f" \
+                || echo "::warning::$f: rustfmt gagal, dilewati"
+            done
+          fi
 
       - name: 3. Jaring pengaman (batalkan kalau kode berubah makna)
         run: |
