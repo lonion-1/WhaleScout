@@ -1,4 +1,6 @@
 name: Raccoons Service (Safe Auto-Fix)
+# Copyright (c) 2026 EazyWhale (https://github.com/lonion-1)
+# Licensed under the BSD 3-Clause
 
 on:
   push:
