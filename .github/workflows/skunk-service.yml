@@ -1,0 +1,172 @@
+name: Skunk Service (Leak Response)
+
+on:
+  # Dipicu otomatis kalau Badger gagal (nama harus persis sama dengan workflow Badger)
+  workflow_run:
+    workflows: ["Badger Service (Security & Runtime Guard)"]
+    types: [completed]
+  # Alert bawaan GitHub Secret Scanning (hanya jalan kalau fiturnya aktif di repo)
+  secret_scanning_alert:
+    types: [created, reopened]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "ID run Badger yang mau diperiksa (opsional)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: write # baca log, hapus log, nonaktifkan workflow
+  issues: write # buat issue + label
+
+concurrency:
+  group: skunk-response
+  cancel-in-progress: false
+
+env:
+  # Hapus log run Badger setelah temuan aman terkirim (issue/webhook)
+  PURGE_LOGS: "true"
+  # Workflow yang dibekukan otomatis saat leak terkonfirmasi, pisah koma.
+  # Contoh: "crawler.yml". Kosong = tidak membekukan apa pun.
+  FREEZE_WORKFLOWS: ""
+
+jobs:
+  skunk:
+    # Untuk workflow_run: hanya bereaksi kalau Badger gagal
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Tangani kebocoran
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          ALERT_URL: ${{ github.event.alert.html_url }}
+          # Opsional: webhook privat (Discord/Slack) untuk detail temuan
+          WEBHOOK: ${{ secrets.SKUNK_WEBHOOK_URL }}
+        run: |
+          set -uo pipefail
+          set +x
+          if [ -n "${WEBHOOK:-}" ]; then echo "::add-mask::$WEBHOOK"; fi
+
+          # Semua file kerja di RAM, dihapus otomatis saat selesai
+          WORK="$(mktemp -d -p /dev/shm)"
+          trap 'rm -rf "$WORK"' EXIT
+
+          # ---------- 1. Ambil bukti dari log Badger (hanya field aman) ----------
+          KIND="unknown"
+          FINDINGS=""
+          if [ -n "${RUN_ID:-}" ]; then
+            gh run view "$RUN_ID" -R "$REPO" --log-failed > "$WORK/log.txt" 2>/dev/null || true
+            # Hanya RuleID/File/Line/Commit + daftar file terlarang. Nilai secret TIDAK diambil.
+            FINDINGS="$(grep -hoE '(RuleID|File|Line|Commit):[[:space:]]+[^[:space:]]+|\[BADGER-FOUND\] .*' "$WORK/log.txt" 2>/dev/null \
+              | tr -d '`\r' | head -n 60)"
+            if [ -n "$FINDINGS" ] || grep -qiE 'leaks? found' "$WORK/log.txt" 2>/dev/null; then
+              KIND="leak"
+            fi
+          fi
+          if [ "$EVENT" = "secret_scanning_alert" ]; then KIND="leak"; fi
+
+          if [ "$KIND" = "leak" ]; then
+            TITLE="🦨 Kemungkinan kebocoran secret terdeteksi"
+            LABEL="skunk-leak"; COLOR="B60205"
+          else
+            TITLE="🦡 Audit Badger gagal (bukan kebocoran terkonfirmasi)"
+            LABEL="badger-error"; COLOR="FBCA04"
+          fi
+          SAFE_BRANCH="$(printf '%s' "${BRANCH:-n/a}" | tr -d '`' | cut -c1-100)"
+          WHERE="${RUN_URL:-${ALERT_URL:-n/a}}"
+
+          # ---------- 2. Kirim detail lewat jalur privat kalau ada ----------
+          PRIVATE=false
+          DELIVERED=0
+          if [ -n "${WEBHOOK:-}" ]; then
+            MSG="$TITLE"$'\n'"Repo: $REPO | Branch: $SAFE_BRANCH | SHA: ${SHA:-n/a}"$'\n'"$WHERE"$'\n'"$FINDINGS"
+            if jq -n --arg m "${MSG:0:1800}" '{content:$m,text:$m}' \
+              | curl -fsS -m 20 -H 'Content-Type: application/json' -d @- "$WEBHOOK" >/dev/null 2>&1; then
+              PRIVATE=true
+              DELIVERED=1
+            else
+              echo "::warning::Webhook gagal, detail akan masuk ke issue."
+            fi
+          fi
+
+          # ---------- 3. Susun isi issue (tanpa nilai secret) ----------
+          {
+            echo "Skunk mendeteksi masalah pada audit keamanan."
+            echo
+            echo "- Sumber: $WHERE"
+            echo "- Branch: \`$SAFE_BRANCH\`"
+            echo "- Commit: \`${SHA:-n/a}\`"
+            echo
+            if [ "$KIND" = "leak" ]; then
+              echo "### Yang harus dilakukan (urut)"
+              echo "1. **Cabut/rotasi secret SEKARANG.** Anggap sudah bocor, menghapusnya dari git saja tidak cukup."
+              echo "2. Cek log akses di penyedia layanan terkait untuk pemakaian tak wajar."
+              echo "3. Bersihkan history (\`git filter-repo\` atau BFG), force-push, lalu minta GitHub membersihkan cache jika perlu."
+              echo "4. Tutup issue ini setelah rotasi selesai."
+            else
+              echo "Tidak ada temuan secret yang bisa dipastikan dari log. Kemungkinan Badger error (misalnya lisensi Gitleaks atau kegagalan jaringan). **Audit sedang buta**, jadi tolong periksa run di atas."
+            fi
+            echo
+            if $PRIVATE; then
+              echo "Detail temuan dikirim ke webhook privat."
+            elif [ -n "$FINDINGS" ]; then
+              echo "### Detail temuan (tanpa nilai secret)"
+              echo '```'
+              echo "$FINDINGS"
+              echo '```'
+            fi
+          } > "$WORK/body.md"
+
+          # ---------- 4. Buat issue (atau tambah komentar kalau sudah ada) ----------
+          gh label create "$LABEL" -R "$REPO" --color "$COLOR" \
+            --description "Dibuat otomatis oleh Skunk" >/dev/null 2>&1 || true
+          NUM="$(gh issue list -R "$REPO" --label "$LABEL" --state open \
+            --json number --jq '.[0].number // empty' 2>/dev/null || true)"
+          if [ -n "$NUM" ]; then
+            gh issue comment "$NUM" -R "$REPO" --body-file "$WORK/body.md" >/dev/null && DELIVERED=1
+          else
+            gh issue create -R "$REPO" --title "$TITLE" --label "$LABEL" \
+              --body-file "$WORK/body.md" >/dev/null && DELIVERED=1
+          fi
+
+          # ---------- 5. Bekukan workflow sensitif (opsional) ----------
+          if [ "$KIND" = "leak" ] && [ -n "${FREEZE_WORKFLOWS:-}" ]; then
+            IFS=',' read -ra WFS <<< "$FREEZE_WORKFLOWS"
+            for wf in "${WFS[@]}"; do
+              wf="$(echo "$wf" | xargs)"
+              [ -z "$wf" ] && continue
+              if gh workflow disable "$wf" -R "$REPO"; then
+                echo "[SKUNK] Workflow dibekukan: $wf (aktifkan lagi setelah rotasi)"
+              else
+                echo "::warning::Gagal membekukan $wf"
+              fi
+            done
+          fi
+
+          # ---------- 6. Hapus log publik HANYA kalau temuan sudah tersimpan ----------
+          if [ "$KIND" = "leak" ] && [ "$PURGE_LOGS" = "true" ] && [ -n "${RUN_ID:-}" ]; then
+            if [ "$DELIVERED" -eq 1 ]; then
+              gh api -X DELETE "repos/$REPO/actions/runs/$RUN_ID/logs" --silent \
+                && echo "[SKUNK] Log run $RUN_ID dihapus." \
+                || echo "::warning::Gagal menghapus log run $RUN_ID"
+            else
+              echo "::warning::Temuan belum terkirim, log TIDAK dihapus."
+            fi
+          fi
+
+          # Gagal terkirim = jangan diam-diam: biar run ini merah dan kamu diberi tahu
+          if [ "$DELIVERED" -ne 1 ]; then
+            echo "::error::[SKUNK] Gagal mengirim notifikasi (issues dimatikan?)."
+            exit 1
+          fi
+          echo "[SKUNK] Selesai ($KIND)."
