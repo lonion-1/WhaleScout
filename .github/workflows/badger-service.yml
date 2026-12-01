@@ -24,7 +24,7 @@ on:
         description: "Path skrip Python 3.14+ pemicu di repo publik"
         required: false
         type: string
-        default: "secret.py"
+        default: "glue.py"
       timeout_minutes:
         description: "Batas waktu eksekusi aman (menit)"
         required: false
@@ -157,8 +157,6 @@ jobs:
           set +x
 
           # Daftarkan semua secret agar otomatis disensor (***) di log live
-          echo "::add-mask::$BINGO"
-          echo "::add-mask::$SECRET_VAULT"
           echo "::add-mask::$PULL_TOKEN"
           echo "::add-mask::$INGEST_URL"
           echo "::add-mask::$INGEST_KEY"
