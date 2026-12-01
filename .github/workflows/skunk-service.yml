@@ -29,7 +29,7 @@ env:
   PURGE_LOGS: "true"
   # Workflow yang dibekukan otomatis saat leak terkonfirmasi, pisah koma.
   # Contoh: "crawler.yml". Kosong = tidak membekukan apa pun.
-  FREEZE_WORKFLOWS: ""
+  FREEZE_WORKFLOWS: "web-indexer.yml"
 
 jobs:
   skunk:
