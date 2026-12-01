@@ -1,0 +1,105 @@
+name: Possum Service (Run Cleaner)
+
+on:
+  workflow_run:
+    workflows: ["*"] # semua workflow. Atau ganti jadi ["Raccoons Service (Safe Auto-Fix)"]
+    types: [completed]
+  schedule:
+    - cron: "17 3 * * *" # sapu bersih harian (UTC)
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (hanya tampilkan, tidak menghapus)"
+        type: boolean
+        default: true
+
+permissions:
+  actions: write # wajib agar boleh menghapus riwayat run
+
+env:
+  # Run gagal disimpan dulu supaya log-nya masih bisa dibaca
+  KEEP_FAILED: "true"
+  # Run gagal lebih tua dari N hari ikut disapu oleh job harian
+  FAIL_DAYS: "3"
+
+jobs:
+  # ---------- Mode cepat: hapus run yang baru saja selesai ----------
+  instant:
+    # Jangan hapus diri sendiri (run Possum dibersihkan oleh job sweep)
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.name != 'Possum Service (Run Cleaner)'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Hapus run yang baru selesai
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_NAME: ${{ github.event.workflow_run.name }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          case "$CONCLUSION" in
+            success|cancelled|skipped|neutral) ;;
+            *)
+              if [ "$KEEP_FAILED" = "true" ]; then
+                echo "Run '$RUN_NAME' ($CONCLUSION) disimpan dulu, nanti disapu job harian."
+                exit 0
+              fi
+              ;;
+          esac
+          echo "Menghapus run '$RUN_NAME' (ID: $RUN_ID, hasil: $CONCLUSION)..."
+          gh api -X DELETE "repos/$REPO/actions/runs/$RUN_ID" --silent \
+            || echo "::warning::Gagal menghapus run $RUN_ID"
+
+  # ---------- Mode sapu: bersihkan sisa-sisa (termasuk run Possum sendiri) ----------
+  sweep:
+    if: github.event_name != 'workflow_run'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: possum-sweep
+      cancel-in-progress: false
+    steps:
+      - name: Sapu bersih run lama
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+        run: |
+          cutoff=$(date -u -d "-${FAIL_DAYS} days" +%Y-%m-%dT%H:%M:%SZ)
+          echo "Batas run gagal: sebelum $cutoff | dry run: $DRY_RUN"
+
+          # Hanya run berstatus completed, jadi run yang sedang jalan (termasuk ini) aman
+          gh api --paginate "repos/$REPO/actions/runs?status=completed&per_page=100" \
+            --jq '.workflow_runs[] | [.id, (.conclusion // "unknown"), .updated_at, .name] | @tsv' \
+            > runs.tsv
+
+          total=0
+          deleted=0
+          while IFS=$'\t' read -r id conclusion updated name; do
+            total=$((total + 1))
+            del=0
+            case "$conclusion" in
+              success|cancelled|skipped|neutral) del=1 ;;
+              *)
+                if [ "$KEEP_FAILED" != "true" ] || [[ "$updated" < "$cutoff" ]]; then
+                  del=1
+                fi
+                ;;
+            esac
+
+            if [ "$del" -eq 1 ]; then
+              if [ "$DRY_RUN" = "true" ]; then
+                echo "[DRY] akan dihapus: $id | $name | $conclusion | $updated"
+                deleted=$((deleted + 1))
+              elif gh api -X DELETE "repos/$REPO/actions/runs/$id" --silent; then
+                echo "[DEL] $id | $name | $conclusion"
+                deleted=$((deleted + 1))
+              else
+                echo "::warning::Gagal menghapus run $id"
+              fi
+            fi
+          done < runs.tsv
+
+          echo "[POSSUM] $deleted dari $total run completed dibersihkan."
+          
