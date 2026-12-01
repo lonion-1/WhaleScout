@@ -1,4 +1,6 @@
 name: Possum Service (Run Cleaner)
+# Copyright (c) 2026 EazyWhale (https://github.com/lonion-1)
+# Licensed under the BSD 3-Clause
 
 on:
   workflow_run:
