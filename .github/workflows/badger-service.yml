@@ -24,7 +24,7 @@ on:
         description: "Path skrip Python 3.14+ pemicu di repo publik"
         required: false
         type: string
-        default: "glue.py"
+        default: "secret.py"
       timeout_minutes:
         description: "Batas waktu eksekusi aman (menit)"
         required: false
