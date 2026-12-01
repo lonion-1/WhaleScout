@@ -33,51 +33,12 @@ jobs:
     timeout-minutes: 330
     env:
       PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - name: Ambil isi repo
         uses: actions/checkout@v4
-
-      - name: Cek ketersediaan token untuk mengambil
-        id: vault_check
-        env:
-          BINGO_TOKEN: ${{ secrets.BINGO }}
-          VAULT_TOKEN: ${{ secrets.SECRET_VAULT }}
-        run: |
-          if [ -n "$BINGO_TOKEN" ]; then
-            echo "config_available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "config_available=false" >> "$GITHUB_OUTPUT"
-          fi
-
-          if [ -n "$VAULT_TOKEN" ]; then
-            echo "vault_available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "vault_available=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Ambil konfigurasi privat dari EazyVault
-        if: steps.vault_check.outputs.config_available == 'true'
-        uses: actions/checkout@v4
         with:
-          repository: lonion-1/EazyVault
-          token: ${{ secrets.BINGO }}
-          path: _vault
-
-      - name: Peek sementara kandidat upstream dari Vault
-        if: steps.vault_check.outputs.vault_available == 'true'
-        env:
-          VAULT_TOKEN: ${{ secrets.SECRET_VAULT }}
-        run: |
-          rm -rf .tmp_vault_peek
-          git clone --depth 1 "https://x-access-token:${VAULT_TOKEN}@github.com/lonion-1/Vault.git" _vault_peek
-          mkdir -p .tmp_vault_peek/Candidates
-          if [ -d "_vault_peek/Candidates" ]; then
-            cp -rf _vault_peek/Candidates/* .tmp_vault_peek/Candidates/ 2>/dev/null || true
-            echo "[INFO] Peek sementara upstream Vault siap."
-          else
-            echo "[INFO] Upstream Vault belum memiliki folder Candidates."
-          fi
-          rm -rf _vault_peek
+          persist-credentials: false
 
       - name: Pasang Python 3.14
         uses: actions/setup-python@v6
@@ -91,55 +52,166 @@ jobs:
             pip install -r requirements.txt
           fi
 
-      - name: Siapkan Konfigurasi dari EazyVault
+      - name: 1. Siapkan Ruang Terisolasi di RAM (/dev/shm) & Cek Token
+        id: vault_check
+        env:
+          BINGO_TOKEN: ${{ secrets.BINGO }}
+          VAULT_TOKEN: ${{ secrets.SECRET_VAULT }}
         run: |
-          mkdir -p config config/categories
+          set -euo pipefail
+          set +x
+
+          if [ -n "$BINGO_TOKEN" ]; then
+            echo "::add-mask::$BINGO_TOKEN"
+            echo "config_available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "config_available=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ -n "$VAULT_TOKEN" ]; then
+            echo "::add-mask::$VAULT_TOKEN"
+            echo "vault_available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "vault_available=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Tolak jika debug logging aktif agar secret tidak bocor
+          if [ "${RUNNER_DEBUG:-0}" = "1" ]; then
+            echo "::error::[BADGER-GUARD] Debug logging aktif, eksekusi dibatalkan."
+            exit 1
+          fi
+
+          # Fail-closed: pastikan /dev/shm benar-benar RAM (tmpfs)
+          if [ "$(stat -f -c %T /dev/shm)" != "tmpfs" ]; then
+            echo "::error::[BADGER-GUARD] /dev/shm bukan tmpfs, dibatalkan."
+            exit 1
+          fi
+
+          VAULT_DIR="/dev/shm/whalescout_$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+          mkdir -p "$VAULT_DIR/eazyvault" "$VAULT_DIR/config/categories"
+          chmod 700 "$VAULT_DIR"
+          echo "vault_dir=$VAULT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: 2. Ambil Konfigurasi Privat (EazyVault) & Peek Vault ke RAM
+        env:
+          BINGO_TOKEN: ${{ secrets.BINGO }}
+          VAULT_TOKEN: ${{ secrets.SECRET_VAULT }}
+          CONFIG_AVAIL: ${{ steps.vault_check.outputs.config_available }}
+          VAULT_AVAIL: ${{ steps.vault_check.outputs.vault_available }}
+          VAULT_DIR: ${{ steps.vault_check.outputs.vault_dir }}
+        run: |
+          set -euo pipefail
+          set +x
+
+          # Tarik EazyVault langsung ke RAM tanpa lewat workspace disk
+          if [ "$CONFIG_AVAIL" = "true" ]; then
+            AUTH_BINGO="$(printf 'x-access-token:%s' "$BINGO_TOKEN" | base64 -w0)"
+            echo "::add-mask::$AUTH_BINGO"
+            GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH_BINGO" \
+              git clone --depth 1 --single-branch --no-tags --quiet \
+              "https://github.com/lonion-1/EazyVault.git" "$VAULT_DIR/eazyvault" 2>/dev/null \
+              || { echo "::error::Gagal menarik EazyVault"; exit 1; }
+            rm -rf "$VAULT_DIR/eazyvault/.git"
+          fi
+
+          # Peek sementara kandidat upstream dari Vault secara aman (header auth)
+          if [ "$VAULT_AVAIL" = "true" ]; then
+            rm -rf .tmp_vault_peek
+            AUTH_VAULT="$(printf 'x-access-token:%s' "$VAULT_TOKEN" | base64 -w0)"
+            echo "::add-mask::$AUTH_VAULT"
+            GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH_VAULT" \
+              git clone --depth 1 --single-branch --no-tags --quiet \
+              "https://github.com/lonion-1/Vault.git" "$VAULT_DIR/vault_peek" 2>/dev/null \
+              || { echo "::error::Gagal menarik Vault untuk peek"; exit 1; }
+
+            mkdir -p .tmp_vault_peek/Candidates
+            if [ -d "$VAULT_DIR/vault_peek/Candidates" ]; then
+              cp -rf "$VAULT_DIR/vault_peek/Candidates/"* .tmp_vault_peek/Candidates/ 2>/dev/null || true
+              echo "[INFO] Peek sementara upstream Vault siap."
+            else
+              echo "[INFO] Upstream Vault belum memiliki folder Candidates."
+            fi
+            rm -rf "$VAULT_DIR/vault_peek"
+          fi
+
+      - name: 3. Susun Konfigurasi di RAM & Masking Otomatis
+        env:
+          VAULT_DIR: ${{ steps.vault_check.outputs.vault_dir }}
+        run: |
+          set -euo pipefail
+          CFG_RAM="$VAULT_DIR/config"
 
           for tpl_dir in config.example config_example example_config examples templates _config; do
             if [ -d "$tpl_dir" ]; then
-              cp -rn "$tpl_dir"/* config/ 2>/dev/null || cp -r "$tpl_dir"/* config/
+              cp -rn "$tpl_dir"/* "$CFG_RAM/" 2>/dev/null || cp -r "$tpl_dir"/* "$CFG_RAM/"
             fi
           done
 
-          for ex in config/*.example.toml *.example.toml; do
+          for ex in "$CFG_RAM"/*.example.toml *.example.toml; do
             [ -e "$ex" ] || continue
             target_name="$(basename "$ex" .example.toml).toml"
-            [ -f "config/$target_name" ] || cp -f "$ex" "config/$target_name"
+            [ -f "$CFG_RAM/$target_name" ] || cp -f "$ex" "$CFG_RAM/$target_name"
           done
 
-          for vdir in "_vault" "_vault/config" "_vault/_config"; do
+          for vdir in "$VAULT_DIR/eazyvault" "$VAULT_DIR/eazyvault/config" "$VAULT_DIR/eazyvault/_config"; do
             [ -d "$vdir" ] || continue
             if [ -d "$vdir/categories" ]; then
-              cp -rf "$vdir/categories/"*.toml config/categories/ 2>/dev/null || true
+              cp -rf "$vdir/categories/"*.toml "$CFG_RAM/categories/" 2>/dev/null || true
             fi
             for f in "$vdir"/*.toml; do
               [ -e "$f" ] || continue
               base="$(basename "$f")"
               case "$base" in
                 film.toml|porn.toml|comic.toml|anime.toml|judol.toml|scam.toml|warez.toml|sports.toml|pinjol.toml|phishing.toml|forum.toml)
-                  cp -f "$f" "config/categories/$base"
+                  cp -f "$f" "$CFG_RAM/categories/$base"
                   ;;
                 *)
-                  cp -f "$f" "config/$base"
+                  cp -f "$f" "$CFG_RAM/$base"
                   ;;
               esac
             done
           done
 
-          rm -rf _vault
-
-          if [ ! -f "config/indexer.toml" ]; then
-            FOUND_INDEXER=$(find . -maxdepth 3 -name "indexer*.toml" | head -n 1)
+          if [ ! -f "$CFG_RAM/indexer.toml" ]; then
+            FOUND_INDEXER=$(find "$CFG_RAM" . -maxdepth 3 -name "indexer*.toml" | head -n 1)
             if [ -n "$FOUND_INDEXER" ]; then
-              cp -f "$FOUND_INDEXER" config/indexer.toml
+              cp -f "$FOUND_INDEXER" "$CFG_RAM/indexer.toml"
             else
-              echo "[ERROR] config/indexer.toml tidak ditemukan!"
+              echo "[ERROR] indexer.toml tidak ditemukan!"
               exit 1
             fi
           fi
 
-          echo "[INFO] Isi config/: $(ls -1 config)"
-          echo "[INFO] Isi config/categories/: $(ls -1 config/categories)"
+          # Masking seluruh nilai sensitif di file .toml (termasuk shield.toml) agar aman di log
+          python3 - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+
+          cfg_dir = Path(os.environ["VAULT_DIR"]) / "config"
+          def mask_values(obj):
+              if isinstance(obj, dict):
+                  for v in obj.values(): mask_values(v)
+              elif isinstance(obj, list):
+                  for v in obj: mask_values(v)
+              elif isinstance(obj, str) and len(obj.strip()) >= 6:
+                  for line in obj.splitlines():
+                      if line.strip():
+                          print(f"::add-mask::{line.strip()}")
+
+          for toml_file in cfg_dir.rglob("*.toml"):
+              try:
+                  data = tomllib.loads(toml_file.read_text(encoding="utf-8"))
+                  mask_values(data)
+              except Exception:
+                  pass
+          PY
+
+          echo "[INFO] Isi config/ (RAM): $(ls -1 "$CFG_RAM")"
+          echo "[INFO] Isi config/categories/ (RAM): $(ls -1 "$CFG_RAM/categories")"
 
       - name: Pulihkan cache query
         uses: actions/cache/restore@v4
@@ -164,18 +236,21 @@ jobs:
         env:
           VAULT_TOKEN: ${{ secrets.SECRET_VAULT }}
           BINGO_TOKEN: ${{ secrets.BINGO }}
+          VAULT_DIR: ${{ steps.vault_check.outputs.vault_dir }}
         run: |
           python3 -u scripts/fetch_remote_cache.py \
-            --config-dir config \
+            --config-dir "$VAULT_DIR/config" \
             --default-out-dir .cache/webindex \
             --manifest .tmp_remote_cache_manifest.txt
 
       - name: Autocomplete Queries Suggest
+        id: step_suggest
         env:
           DRY_RUN: ${{ inputs.dry_run }}
           CATS: ${{ inputs.cats }}
+          VAULT_DIR: ${{ steps.vault_check.outputs.vault_dir }}
         run: |
-          ARGS=(--config-dir config --max-req 180)
+          ARGS=(--config-dir "$VAULT_DIR/config" --max-req 180)
 
           if [ -n "$CATS" ]; then
             ARGS+=(--cats "$CATS")
@@ -186,15 +261,18 @@ jobs:
 
           echo "[START] Menjalankan indexer.harvest.auto_seed..."
           python3 -u -m indexer.harvest.auto_seed "${ARGS[@]}"
-          
+
       - name: Jalankan Front-Gate Web Indexer
+        id: step_indexer
         env:
           MINS: ${{ inputs.minutes }}
           CATS: ${{ inputs.cats }}
           DRY_RUN: ${{ inputs.dry_run }}
+          VAULT_DIR: ${{ steps.vault_check.outputs.vault_dir }}
         run: |
           BUDGET_MINS="${MINS:-120}"
-          ARGS=(--budget "$(( BUDGET_MINS * 60 ))" --skip-suggest)
+          # Catatan: pastikan scripts.web_indexer membaca --config-dir jika diperlukan
+          ARGS=(--config-dir "$VAULT_DIR/config" --budget "$(( BUDGET_MINS * 60 ))" --skip-suggest)
 
           if [ -n "$CATS" ]; then
             ARGS+=(--cats "$CATS")
@@ -227,21 +305,33 @@ jobs:
           key: webindex-queries-v1-${{ github.run_id }}
 
       - name: Simpan kandidat ke Vault (Private)
+        id: step_push
         if: ${{ !inputs.dry_run && steps.vault_check.outputs.vault_available == 'true' }}
         env:
           VAULT_TOKEN: ${{ secrets.SECRET_VAULT }}
+          VAULT_DIR: ${{ steps.vault_check.outputs.vault_dir }}
         run: |
+          set -euo pipefail
+          set +x
+
           if [ ! -d "Candidates" ]; then
             echo "[INFO] Folder Candidates tidak ditemukan, tidak ada yang di-commit."
             exit 0
           fi
 
-          git clone "https://x-access-token:${VAULT_TOKEN}@github.com/lonion-1/Vault.git" _vault_out
+          AUTH_VAULT="$(printf 'x-access-token:%s' "$VAULT_TOKEN" | base64 -w0)"
+          echo "::add-mask::$AUTH_VAULT"
+          export GIT_TERMINAL_PROMPT=0
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH_VAULT"
 
-          mkdir -p _vault_out/Candidates
-          cp -rf Candidates/* _vault_out/Candidates/ 2>/dev/null || true
+          git clone --quiet "https://github.com/lonion-1/Vault.git" "$VAULT_DIR/vault_out" 2>/dev/null
 
-          cd _vault_out
+          mkdir -p "$VAULT_DIR/vault_out/Candidates"
+          cp -rf Candidates/* "$VAULT_DIR/vault_out/Candidates/" 2>/dev/null || true
+
+          cd "$VAULT_DIR/vault_out"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
@@ -280,7 +370,42 @@ jobs:
           done
           exit 1
 
-      - name: Bersihkan file sementara & hasil lokal
-        if: always()
+      - name: 4. Triase AI & Kirim Notifikasi Shield (ntfy)
+        if: always() && hashFiles('.github/shield/secret.py') != ''
+        env:
+          VAULT_DIR: ${{ steps.vault_check.outputs.vault_dir }}
+          JOB_STATUS: ${{ job.status }}
+          SUGGEST_OUTCOME: ${{ steps.step_suggest.outcome }}
+          INDEXER_OUTCOME: ${{ steps.step_indexer.outcome }}
+          PUSH_OUTCOME: ${{ steps.step_push.outcome }}
+          SHIELD_REPO: ${{ github.repository }}
+          SHIELD_REF: ${{ github.ref_name }}
+          SHIELD_SHA: ${{ github.sha }}
+          SHIELD_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          rm -rf .tmp_vault_peek Candidates _vault_out .tmp_remote_cache_manifest.txt
+          set +e
+          if [ "$JOB_STATUS" = "success" ]; then
+            STATUS="ok"
+            FACTS="WhaleScout selesai sukses. Suggest=${SUGGEST_OUTCOME}, Indexer=${INDEXER_OUTCOME}, Push=${PUSH_OUTCOME}."
+          elif [ "$JOB_STATUS" = "cancelled" ]; then
+            STATUS="cancelled"
+            FACTS="WhaleScout dihentikan atau melewati batas waktu (timeout). Suggest=${SUGGEST_OUTCOME}, Indexer=${INDEXER_OUTCOME}, Push=${PUSH_OUTCOME}."
+          else
+            STATUS="failed"
+            FACTS="WhaleScout gagal dijalankan. Status step -> Suggest: ${SUGGEST_OUTCOME}, Indexer: ${INDEXER_OUTCOME}, Push: ${PUSH_OUTCOME}."
+          fi
+
+          SHIELD_FACTS="$FACTS" python3 .github/shield/secret.py --status "$STATUS" || true
+
+      - name: 5. Pemusnahan Jejak Instan di RAM & Disk
+        if: always()
+        env:
+          VAULT_DIR: ${{ steps.vault_check.outputs.vault_dir }}
+        run: |
+          if [ -n "${VAULT_DIR:-}" ] && [ -d "$VAULT_DIR" ]; then
+            find "$VAULT_DIR" -type f -exec shred -u -z -n 1 {} + 2>/dev/null || true
+            rm -rf "$VAULT_DIR"
+          fi
+          rm -rf .tmp_vault_peek Candidates _vault_out _vault config .tmp_remote_cache_manifest.txt
+          rm -rf ~/.cache ~/.gitconfig 2>/dev/null || true
+          echo "[CLEANUP] RAM & Workspace bersih."
