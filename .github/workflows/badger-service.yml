@@ -52,6 +52,10 @@ jobs:
   preflight-audit:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      files_outcome: ${{ steps.files.outcome }}
+      gitleaks_outcome: ${{ steps.gitleaks.outcome }}
+      forbidden_list: ${{ steps.files.outputs.forbidden_list }}
     steps:
       - name: Checkout Public Repo
         uses: actions/checkout@v4
@@ -60,9 +64,12 @@ jobs:
           persist-credentials: false
 
       - name: Pastikan tidak ada file sensitif / binary di repo publik
+        id: files
         run: |
           python3 - <<'PY'
           import fnmatch
+          import os
+          import re
           import subprocess
           import sys
 
@@ -97,6 +104,10 @@ jobs:
 
           for f, why in found:
               print(f"[BADGER-FOUND] {f} ({why})")
+          # Daftar singkat (nama file saja, tanpa isi) untuk job notifikasi
+          safe = [re.sub(r"[\x00-\x1f]", "?", f"{f} ({why})") for f, why in found[:20]]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as o:
+              o.write("forbidden_list<<BADGER_EOF\n" + "\n".join(safe) + "\nBADGER_EOF\n")
           if found:
               print("::error::[BADGER] File terlarang terdeteksi di repo publik!")
               sys.exit(1)
@@ -104,6 +115,8 @@ jobs:
           PY
 
       - name: Scan Gitleaks (Deteksi token/kredensial selip)
+        id: gitleaks
+        if: ${{ !cancelled() }}
         uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -144,8 +157,8 @@ jobs:
           set +x
 
           # Daftarkan semua secret agar otomatis disensor (***) di log live
-          echo "::add-mask::BINGO"
-          echo "::add-mask::X_LINK"
+          echo "::add-mask::$BINGO"
+          echo "::add-mask::$SECRET_VAULT"
           echo "::add-mask::$PULL_TOKEN"
           echo "::add-mask::$INGEST_URL"
           echo "::add-mask::$INGEST_KEY"
@@ -252,7 +265,7 @@ jobs:
 
           # Konsol publik dibungkam total, tapi exit code tetap diteruskan
           set +e
-          python3 "$REAL" 2>/dev/null
+          python3 "$REAL" >/dev/null 2>&1
           rc=$?
           echo "[BADGER] Glue selesai, exit code: $rc"
           exit "$rc"
@@ -270,3 +283,116 @@ jobs:
           git -C "$GITHUB_WORKSPACE" clean -ffdxq 2>/dev/null || true
           rm -rf ~/.cache ~/.gitconfig 2>/dev/null || true
           echo "[BADGER] Area bersih. Siap diserahkan ke Possum."
+
+  # =========================================================================
+  # FASE 4: SHIELD (triase AI Groq + ping ntfy) lewat .github/shield/secret.py
+  # Jalan di mode panggilan, apa pun hasil audit/crawler. Gagal kirim ping
+  # tidak boleh menggagalkan crawler (continue-on-error).
+  # =========================================================================
+  shield:
+    if: ${{ !cancelled() && inputs.config_repo != '' }}
+    needs: [preflight-audit, guarded-execution]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout hanya folder shield
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/shield
+
+      - name: Setup Python 3.14+
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Shield (config ke RAM, triase AI, ping ntfy)
+        continue-on-error: true
+        env:
+          PULL_TOKEN: ${{ secrets.GH_PULL_TOKEN }}
+          CONFIG_REPO: ${{ inputs.config_repo }}
+          PRE_RESULT: ${{ needs.preflight-audit.result }}
+          PRE_FILES: ${{ needs.preflight-audit.outputs.files_outcome }}
+          PRE_GITLEAKS: ${{ needs.preflight-audit.outputs.gitleaks_outcome }}
+          FORBIDDEN_LIST: ${{ needs.preflight-audit.outputs.forbidden_list }}
+          RUN_RESULT: ${{ needs.guarded-execution.result }}
+          SHIELD_REPO: ${{ github.repository }}
+          SHIELD_REF: ${{ github.ref_name }}
+          SHIELD_SHA: ${{ github.sha }}
+          SHIELD_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          set +x
+          echo "::add-mask::$PULL_TOKEN"
+
+          if [ "${RUNNER_DEBUG:-0}" = "1" ]; then
+            echo "::warning::[SHIELD] Debug logging aktif, dilewati."
+            exit 0
+          fi
+
+          # ---------- Tentukan status dari hasil job sebelumnya ----------
+          if [ "$PRE_FILES" = "failure" ] || [ "$PRE_GITLEAKS" = "failure" ]; then
+            STATUS="leak_suspected"
+          elif [ "$PRE_RESULT" != "success" ]; then
+            STATUS="audit_error"
+          else
+            case "$RUN_RESULT" in
+              success)   STATUS="ok" ;;
+              failure)   STATUS="failed" ;;
+              cancelled) STATUS="cancelled" ;;
+              *) echo "[SHIELD] Tidak ada yang perlu dilaporkan."; exit 0 ;;
+            esac
+          fi
+          FACTS="audit_files=${PRE_FILES:-n/a}"$'\n'"audit_gitleaks=${PRE_GITLEAKS:-n/a}"$'\n'"crawler=${RUN_RESULT:-n/a}"
+          if [ -n "$FORBIDDEN_LIST" ]; then
+            FACTS+=$'\n'"file_terlarang:"$'\n'"$FORBIDDEN_LIST"
+          fi
+          export SHIELD_STATUS="$STATUS" SHIELD_FACTS="$FACTS"
+
+          # ---------- Tarik config privat ke RAM ----------
+          if [ "$(stat -f -c %T /dev/shm)" != "tmpfs" ]; then
+            echo "::warning::[SHIELD] /dev/shm bukan tmpfs, dibatalkan."
+            exit 1
+          fi
+          re='^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'
+          [[ "$CONFIG_REPO" =~ $re ]] || { echo "::warning::[SHIELD] config_repo tidak valid"; exit 1; }
+
+          VAULT="$(mktemp -d -p /dev/shm shield_XXXXXXXX)"
+          trap 'find "$VAULT" -type f -exec shred -u -z -n 1 {} + 2>/dev/null; rm -rf "$VAULT"' EXIT
+          chmod 700 "$VAULT"
+
+          AUTH="$(printf 'x-access-token:%s' "$PULL_TOKEN" | base64 -w0)"
+          echo "::add-mask::$AUTH"
+          export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $AUTH"
+          git clone --depth 1 --single-branch --no-tags --quiet \
+            "https://github.com/${CONFIG_REPO}.git" "$VAULT/config" 2>/dev/null \
+            || { echo "::warning::[SHIELD] Gagal menarik config privat"; exit 1; }
+          rm -rf "$VAULT/config/.git"
+          export VAULT_DIR="$VAULT"
+
+          # ---------- Sensor semua nilai string di TOML (API key, topik ntfy, dll) ----------
+          python3 - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+
+          def mask_values(obj):
+              if isinstance(obj, dict):
+                  for v in obj.values(): mask_values(v)
+              elif isinstance(obj, list):
+                  for v in obj: mask_values(v)
+              elif isinstance(obj, str) and len(obj.strip()) >= 6:
+                  for line in obj.splitlines():
+                      if line.strip():
+                          print(f"::add-mask::{line.strip()}")
+
+          for f in Path(os.environ["VAULT_DIR"]).joinpath("config").rglob("*.toml"):
+              try:
+                  mask_values(tomllib.loads(f.read_text(encoding="utf-8")))
+              except Exception:
+                  pass
+          PY
+
+          # ---------- Jalankan Shield (output-nya hanya baris status aman) ----------
+          python3 .github/shield/secret.py
