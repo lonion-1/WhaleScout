@@ -1,4 +1,6 @@
 name: Badger Service (Security & Runtime Guard)
+# Copyright (c) 2026 EazyWhale (https://github.com/lonion-1)
+# Licensed under the BSD 3-Clause
 
 on:
   # 1. Mode Audit: scan repo publik tiap push/PR + audit mingguan seluruh history
