@@ -144,6 +144,8 @@ jobs:
           set +x
 
           # Daftarkan semua secret agar otomatis disensor (***) di log live
+          echo "::add-mask::BINGO"
+          echo "::add-mask::X_LINK"
           echo "::add-mask::$PULL_TOKEN"
           echo "::add-mask::$INGEST_URL"
           echo "::add-mask::$INGEST_KEY"
@@ -250,7 +252,7 @@ jobs:
 
           # Konsol publik dibungkam total, tapi exit code tetap diteruskan
           set +e
-          python3 "$REAL" >/dev/null 2>&1
+          python3 "$REAL" 2>/dev/null
           rc=$?
           echo "[BADGER] Glue selesai, exit code: $rc"
           exit "$rc"
