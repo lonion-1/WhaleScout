@@ -20,7 +20,7 @@ env:
   # Run gagal disimpan dulu supaya log-nya masih bisa dibaca
   KEEP_FAILED: "true"
   # Run gagal lebih tua dari N hari ikut disapu oleh job harian
-  FAIL_DAYS: "3"
+  FAIL_DAYS: "1"
 
 jobs:
   # ---------- Mode cepat: hapus run yang baru saja selesai ----------
