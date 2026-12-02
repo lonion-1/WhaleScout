@@ -527,13 +527,6 @@ class FrontGateIndexer:
                         f"reject={self.stats['rejected']} frontier={len(self.state.frontier)} "
                         f"sisa={int(deadline_ts - time.monotonic())}s",
                     )
-                ap = argparse.ArgumentParser(description="Front-Gate Web Indexer (Tier 1)")
-                ap.add_argument(
-                    "--config-dir",
-                    default="",
-                    help="Direktori konfigurasi TOML (default: config/)",
-                )
-    
         finally:
             ex.shutdown(wait=False, cancel_futures=True)
 
@@ -707,6 +700,12 @@ async def _run_pipeline_async(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Front-Gate Web Indexer (Tier 1)")
+    # Tambahkan dukungan --config-dir agar menerima path konfigurasi di RAM (/dev/shm)
+    ap.add_argument(
+        "--config-dir",
+        default="",
+        help="Direktori konfigurasi TOML (default: deteksi otomatis / EAZY_INDEXER_CFG)",
+    )
     ap.add_argument(
         "--check-config",
         action="store_true",
@@ -731,8 +730,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = ap.parse_args(argv)
 
+    # Teruskan path --config-dir (atau None untuk fallback otomatis) ke config_loader
     try:
-        cfg = load_indexer_config()
+        cfg = load_indexer_config(args.config_dir or None)
     except ConfigError as e:
         log("CONFIG", f"GAGAL: {e}")
         return 2
