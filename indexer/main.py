@@ -527,6 +527,13 @@ class FrontGateIndexer:
                         f"reject={self.stats['rejected']} frontier={len(self.state.frontier)} "
                         f"sisa={int(deadline_ts - time.monotonic())}s",
                     )
+                ap = argparse.ArgumentParser(description="Front-Gate Web Indexer (Tier 1)")
+                ap.add_argument(
+                    "--config-dir",
+                    default="",
+                    help="Direktori konfigurasi TOML (default: config/)",
+                )
+    
         finally:
             ex.shutdown(wait=False, cancel_futures=True)
 
