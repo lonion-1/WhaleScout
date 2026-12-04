@@ -5,7 +5,7 @@ __pycache__/
 .cache/
 _vault/
 benign_pool.txt
-.env
+*.env
 
 # Jika di atas ada aturan yang memblokir .toml / .jsonl, buka dengan ini:
 !pyproject.toml
