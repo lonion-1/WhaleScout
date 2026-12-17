@@ -1,0 +1,4 @@
+# target disamarkan di log publik; isi asli lewat secret TARGETS
+rps = 2
+user_agent = "Kurumi-EazyWhale/1.0"
+respect_robots = true
